@@ -17,6 +17,19 @@ from .visibility import GpuVisibilityPass
 from .shadow import GpuShadowPass
 
 
+_SIMPLIFIED_CACHE_MAX_ENTRIES = 4
+_SIMPLIFIED_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _exact_array_match(left, right):
+    if left is None or right is None:
+        return left is right
+    a, b = np.asarray(left), np.asarray(right)
+    return (a.dtype == b.dtype and a.shape == b.shape
+            and np.array_equal(np.ascontiguousarray(a).view(np.uint8).reshape(-1),
+                               np.ascontiguousarray(b).view(np.uint8).reshape(-1)))
+
+
 class GpuRenderer:
     """Use hardware raster depth and the existing CPU drawing techniques.
 
@@ -41,7 +54,12 @@ class GpuRenderer:
         self.line_stroke_cache_hits = 0
         self.line_stroke_cache_misses = 0
         self._construction_cache = {}
-        self._simplified = None
+        self._simplified_cache = OrderedDict()
+        self._simplified_cache_bytes = 0
+        self._simplified_cache_hits = 0
+        self._simplified_cache_misses = 0
+        self._simplified_frame_hits = 0
+        self._simplified_frame_misses = 0
         self.watercolour_deferred = False
 
     def close(self):
@@ -57,7 +75,8 @@ class GpuRenderer:
         self._view = self._view_key = None
         self._line_cache.clear()
         self._construction_cache.clear()
-        self._simplified = None
+        self._simplified_cache.clear()
+        self._simplified_cache_bytes = 0
 
     def render(self, viewport, request: contracts.RenderRequest, settings):
         steps = self.render_steps(viewport, request, settings)
@@ -75,6 +94,8 @@ class GpuRenderer:
         self.visibility_pass.readback_bytes = 0
         self.shadow_depth_metrics = []
         self.watercolour_deferred = False
+        self._simplified_frame_hits = 0
+        self._simplified_frame_misses = 0
         line_cache_frame = {"hits": 0, "misses": 0}
         s = presets.clean(settings)
         width, height = drawing.drawing_size(viewport.camera, request.width)
@@ -96,7 +117,6 @@ class GpuRenderer:
                             visibility_provider=self.visibility_pass)
             self._view, self._view_key = view, view_key
             self._construction_cache.clear()
-            self._simplified = None
         view_ms = (time.perf_counter() - started) * 1000.0
         yield 'depth_visibility'
         preparation_started = time.perf_counter()
@@ -191,9 +211,7 @@ class GpuRenderer:
             return self._construction_cache[key]
 
         def simplify_provider(segs, outlines, height):
-            if self._simplified is None:
-                self._simplified = strokes.simplify(segs, outlines, height)
-            return self._simplified
+            return self._simplified_for(view_key, segs, outlines, height)
 
         layers = yield from drawing.render_steps(
             viewport, presets.line_style(s), request.width, view=view,
@@ -248,6 +266,8 @@ class GpuRenderer:
                                 "geometry_preparation_hits": self.preparation.hits,
                                 "line_stroke_cache_hits": line_cache_frame["hits"],
                                 "line_stroke_cache_misses": line_cache_frame["misses"],
+                                "simplification_cache_hits": self._simplified_frame_hits,
+                                "simplification_cache_misses": self._simplified_frame_misses,
                                 "view_cache_hit": reused_view,
                                 "material_surface_resolution_ms": material_resolution_ms,
                                 "total_ms": total_ms,
@@ -262,3 +282,39 @@ class GpuRenderer:
                                 "cpu_image_fallback": False,
                                 "cpu_reference_material_ids": reference_ids,
                                 "gpu_depth_with_cpu_legacy_techniques": True}
+
+    def _simplified_for(self, key, segs, outlines, height):
+        """Reuse exact line simplification results across recurring view states."""
+        segments = np.asarray(segs)
+        outline_values = None if outlines is None else np.asarray(outlines)
+        cache_key = (key, int(height))
+        cached = self._simplified_cache.get(cache_key)
+        if cached is not None:
+            old_segments, old_outlines, result, size = cached
+            if (_exact_array_match(old_segments, segments)
+                    and _exact_array_match(old_outlines, outline_values)):
+                self._simplified_cache.move_to_end(cache_key)
+                self._simplified_cache_hits += 1
+                self._simplified_frame_hits += 1
+                return result
+            self._simplified_cache.pop(cache_key)
+            self._simplified_cache_bytes -= size
+
+        self._simplified_cache_misses += 1
+        self._simplified_frame_misses += 1
+        result = strokes.simplify(segments, outline_values, height)
+        old_segments = np.array(segments, copy=True, order="C")
+        old_outlines = (None if outline_values is None
+                        else np.array(outline_values, copy=True, order="C"))
+        size = sum(array.nbytes for array in (old_segments, old_outlines, *result)
+                   if array is not None)
+        if size <= _SIMPLIFIED_CACHE_MAX_BYTES:
+            self._simplified_cache[cache_key] = (
+                old_segments, old_outlines, result, size)
+            self._simplified_cache_bytes += size
+            while (len(self._simplified_cache) > _SIMPLIFIED_CACHE_MAX_ENTRIES
+                   or self._simplified_cache_bytes > _SIMPLIFIED_CACHE_MAX_BYTES):
+                _old_key, (_old_segments, _old_outlines, _old_result, old_size) = (
+                    self._simplified_cache.popitem(last=False))
+                self._simplified_cache_bytes -= old_size
+        return result

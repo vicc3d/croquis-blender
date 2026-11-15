@@ -338,17 +338,19 @@ class GeometryCache:
         cached_core = cached.arrays if cached is not None else None
         cached_signature = cached.signature if cached is not None else None
         fresh_core, reads = _capture_mesh_core(mesh)
-        fresh_signature = _geometry_content_signature(fresh_core)
-        self.core_signature_computations += 1
         self.core_foreach_get_calls += reads
         self.core_revalidations += int(cached_core is not None or candidate)
-        unchanged = (cached_core is not None and cached_signature == fresh_signature
-                     and cached_core is not None
+        unchanged = (cached_core is not None
                      and _arrays_exact_equal(cached_core, fresh_core))
         if unchanged:
             self._clear_candidates(core_key)
             self._eviction_order.move_to_end(("core", core_key))
             return cached_core, cached_signature
+
+        # Exact comparison is the correctness check. Hashing is only needed
+        # for changed data that will be stored under a new content identity.
+        fresh_signature = _geometry_content_signature(fresh_core)
+        self.core_signature_computations += 1
 
         # A missing old core cannot be proven equal from a digest alone, so
         # fail closed and rebuild any candidate world-space outputs.

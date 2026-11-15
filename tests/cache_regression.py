@@ -175,6 +175,8 @@ cache = sv.GeometryCache()
 base_view = sv.BlenderView(bpy.context, depsgraph, camera, cache=cache)
 first_misses = cache.misses
 repeat_view = sv.BlenderView(bpy.context, depsgraph, camera, cache=cache)
+model_core_key = next(iter(cache._core_entries))
+model_core_signature = cache._core_entries[model_core_key].signature
 check(cache.hits > 0 and cache.misses == first_misses,
       "an unchanged evaluated mesh reuses the geometry cache")
 check(repeat_view.geometry_key == base_view.geometry_key,
@@ -186,6 +188,7 @@ check(repeat_view.geometry_key == base_view.geometry_key,
 hits_before_candidate = cache.hits
 misses_before_candidate = cache.misses
 revalidations_before_candidate = cache.core_revalidations
+signature_computations_before_candidate = cache.core_signature_computations
 cache.invalidate_updates((SimpleNamespace(
     id=model, is_updated_transform=False,
     is_updated_geometry=True, is_updated_shading=True),))
@@ -196,6 +199,10 @@ check(cache.hits > hits_before_candidate
       "geometry notification revalidates exact local content before reusing world arrays")
 check(compare_views("unchanged update candidate", candidate_view, base_view),
       "unchanged geometry candidate returns byte-identical world arrays")
+check(cache.core_signature_computations == signature_computations_before_candidate,
+      "unchanged geometry candidate avoids recomputing its content hash")
+check(cache._core_entries[model_core_key].signature == model_core_signature,
+      "exactly unchanged core retains its cache identity")
 
 # A material-only image colour edit changes the paint key, while the exact
 # captured geometry buffers and their key remain unchanged.
@@ -307,7 +314,7 @@ check(compare_views("single linked modifier update", modifier_incremental,
                     modifier_rebuilt),
       "single-instance modifier update equals a full linked geometry rebuild")
 check(linked_cache.core_signature_computations
-      == modifier_core_captures_before + 2
+      == modifier_core_captures_before + 1
       and linked_cache.core_misses == modifier_core_misses_before + 1
       and linked_cache.core_revalidations
       == modifier_revalidations_before + 1
@@ -321,7 +328,7 @@ check(linked_cache.hits >= modifier_world_hits_before + linked_instances - 1,
 # validation proves reuse is safe.
 mesh_update_world_entries = len(linked_cache._world_entries)
 mesh_update_invalidations_before = linked_cache.invalidations
-mesh_update_core_captures_before = linked_cache.core_signature_computations
+mesh_update_core_revalidations_before = linked_cache.core_revalidations
 mesh_update_hits_before = linked_cache.hits
 model.data.update()
 bpy.context.view_layer.update()
@@ -337,8 +344,8 @@ check(compare_views("shared Mesh update", mesh_update_incremental,
 check(linked_cache.invalidations - mesh_update_invalidations_before
       >= mesh_update_world_entries,
       "shared Mesh update nominates all linked world entries for validation")
-check(linked_cache.core_signature_computations - mesh_update_core_captures_before >= 2,
-      "shared Mesh update validates each distinct linked evaluated core")
+check(linked_cache.core_revalidations - mesh_update_core_revalidations_before >= 1,
+      "shared Mesh update exactly validates its affected shared core")
 check(linked_cache.hits - mesh_update_hits_before >= linked_instances - 1,
       "unchanged shared Mesh update reuses unaffected linked world arrays after exact validation")
 
@@ -364,6 +371,7 @@ check(incremental.geometry_key != material_color_view.geometry_key,
       "object transform changes the captured geometry content key")
 
 geometry_key_before_vertex_edit = incremental.geometry_key
+core_signature_before_vertex_edit = cache._core_entries[model_core_key].signature
 model.data.vertices[0].co.x += 0.19
 model.data.update()
 bpy.context.view_layer.update()
@@ -389,6 +397,8 @@ check(cache.misses > misses_before,
       "vertex edit rejects the stale world-space cache candidate")
 check(incremental.geometry_key != geometry_key_before_vertex_edit,
       "vertex edit changes the captured geometry content key")
+check(cache._core_entries[model_core_key].signature != core_signature_before_vertex_edit,
+      "exactly changed core receives a new cache identity")
 check(cache.invalidations > 0,
       "depsgraph geometry changes invalidate stale cached mesh arrays")
 

@@ -36,6 +36,41 @@ def test_render_frame_reports_gpu_residency_from_texture():
     assert RenderFrame(generation=1, texture=object()).is_gpu_resident
 
 
+def test_gpu_renderer_reuses_only_exact_simplification_inputs():
+    from croquis_blender.core import strokes
+    from croquis_blender.rendering.gpu.renderer import GpuRenderer
+
+    renderer = GpuRenderer()
+    original = strokes.simplify
+    calls = []
+
+    def counted(segs, outlines, height):
+        calls.append(1)
+        return original(segs, outlines, height)
+
+    a = np.array([[i * 3., 0., i * 3. + 2., 1.] for i in range(12)])
+    b = a.copy()
+    b[:, 1] = 4.
+    outline = np.arange(len(a)) % 3 == 0
+    strokes.simplify = counted
+    try:
+        a_first = renderer._simplified_for("A", a, outline, 1000)
+        b_first = renderer._simplified_for("B", b, outline, 1000)
+        a_second = renderer._simplified_for("A", a.copy(), outline.copy(), 1000)
+        for actual, expected in zip(a_first, a_second):
+            np.testing.assert_array_equal(actual, expected)
+        assert len(calls) == 2
+        assert renderer._simplified_cache_hits == 1
+
+        changed = a.copy()
+        changed[0, 0] = np.nextafter(changed[0, 0], np.inf)
+        renderer._simplified_for("A", changed, outline, 1000)
+        assert len(calls) == 3
+    finally:
+        strokes.simplify = original
+        renderer.close()
+
+
 def test_cached_plane_order_is_exact_across_camera_sides_and_geometry_revisions():
     from croquis_blender.core import marker
     from croquis_blender.rendering.preparation import GeometryPreparation

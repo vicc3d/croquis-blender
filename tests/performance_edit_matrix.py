@@ -182,6 +182,8 @@ def render_frame(scene, camera_obj, settings, *, mutation=None, keep_pixels=Fals
         "renderer_timings": timings,
         "line_stroke_cache_hits": int(timings.get("line_stroke_cache_hits", 0)),
         "line_stroke_cache_misses": int(timings.get("line_stroke_cache_misses", 0)),
+        "simplification_cache_hits": int(timings.get("simplification_cache_hits", 0)),
+        "simplification_cache_misses": int(timings.get("simplification_cache_misses", 0)),
         "depth_result_cache_hits": int(bool(depth_cache_observed and depth_stats.get("result_cache_hit"))),
         "depth_result_cache_misses": int(bool(depth_cache_observed
                                                 and depth_stats.get("result_cache_hit") is False)),
@@ -411,6 +413,10 @@ try:
             frame["line_stroke_cache_hits"] > 0
             and frame["line_stroke_cache_misses"] == 0
             for frame in warm_frames))
+        simplification_reuse = all(
+            frame["simplification_cache_hits"] > 0
+            and frame["simplification_cache_misses"] == 0
+            for frame in warm_frames)
         depth_result_reuse = (case_name not in ("instance_transform", "geometry_modifier")
                               or any(frame["depth_result_cache_hits"] > 0
                                      for frame in warm_frames))
@@ -425,7 +431,7 @@ try:
         equivalent = (all(item["status"] == "passed" for item in equivalence)
                       and warmup_equivalent)
         status = ("passed" if complete and equivalent and line_stroke_reuse and depth_result_reuse
-                  and coverage_cache_reuse and material_geometry_reuse
+                  and simplification_reuse and coverage_cache_reuse and material_geometry_reuse
                   and p95 <= TARGET_P95_MS else "failed")
         report["edits"][case_name] = {
             "status": status,
@@ -437,6 +443,7 @@ try:
                          "equivalence_checks": len(equivalence),
                          "equivalence_passed": equivalent,
                          "material_line_stroke_reuse_after_cold_capture": line_stroke_reuse,
+                         "repeated_simplification_state_reuse": simplification_reuse,
                          "material_edit_avoids_geometry_revalidation": material_geometry_reuse,
                          "repeated_depth_state_reuse": depth_result_reuse,
                          "repeated_coverage_state_reuse": coverage_cache_reuse},
@@ -453,6 +460,8 @@ try:
                     "geometry_cache_misses": sum(f["cache_misses"] for f in warmup_frames),
                     "line_stroke_cache_hits": sum(f["line_stroke_cache_hits"] for f in warmup_frames),
                     "line_stroke_cache_misses": sum(f["line_stroke_cache_misses"] for f in warmup_frames),
+                    "simplification_cache_hits": sum(f["simplification_cache_hits"] for f in warmup_frames),
+                    "simplification_cache_misses": sum(f["simplification_cache_misses"] for f in warmup_frames),
                     "depth_result_cache_hits": sum(f["depth_result_cache_hits"] for f in warmup_frames),
                     "depth_result_cache_misses": sum(f["depth_result_cache_misses"] for f in warmup_frames),
                     "depth_readback_bytes": sum(f["depth_readback_bytes"] for f in warmup_frames),
