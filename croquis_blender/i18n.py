@@ -7,6 +7,7 @@ import bpy
 #: Every word of the panel, the operators and their messages.
 WORDS = {
     "es": {
+        "Transparent film": "Película transparente",
         "0: no lines, only colour and shade": "0: sin líneas, solo color y sombra",
         "1600 pixels wide": "1600 píxeles de ancho",
         "2400 pixels wide": "2400 píxeles de ancho",
@@ -131,6 +132,7 @@ WORDS = {
         "Your own choices": "Tus propias elecciones",
     },
     "pt-BR": {
+        "Transparent film": "Filme transparente",
         "0: no lines, only colour and shade": "0: sem linhas, só cor e sombra",
         "1600 pixels wide": "1600 pixels de largura",
         "2400 pixels wide": "2400 pixels de largura",

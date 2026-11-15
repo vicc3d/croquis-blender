@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Victor Crespo (3dvic.com · github.com/vicc3d)
-"""The Croquis tab in the 3D viewport's sidebar: a few boxes, one decision
-each, and the button that draws."""
+"""Original Croquis controls and drawing/export actions in Render Properties."""
 from __future__ import annotations
 
 import bpy
 
 
 class _Base:
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Croquis"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "render"
 
 
 class CROQUIS_PT_main(_Base, bpy.types.Panel):
     bl_label = "Croquis"
+    bl_order = -10
 
     def draw(self, context):
         s = context.scene.croquis
@@ -95,6 +95,7 @@ class CROQUIS_PT_composition(_Base, bpy.types.Panel):
         row.prop(s, "unfinished", toggle=True)
         row.prop(s, "construction", toggle=True)
         row.prop(s, "ground", toggle=True)
+        col.prop(context.scene.render, "film_transparent", text="Transparent film")
         # The scene's Film ▸ Transparent draws on clear film, with no paper.
         clear = context.scene.render.film_transparent
         if clear:

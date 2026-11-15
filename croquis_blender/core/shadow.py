@@ -116,18 +116,21 @@ def ground_level(tris: np.ndarray) -> float:
     return min(float(levels[int(np.argmax(sums))]) / 50.0, 0.0)
 
 
-def shadow_map(tris: np.ndarray, light: np.ndarray):
+def shadow_map(tris: np.ndarray, light: np.ndarray, depth_provider=None):
     """``(M, texel, smap)``: the light's matrix, a texel's world size and
     the depth buffer seen from the light, shared by the model's and the
     ground's shadows."""
     L = light / max(np.linalg.norm(light), 1e-12)
     M, texel = light_matrix(tris, L)
-    smap, _sidx = vis.depth_buffer(tris, M, MAP_SIZE, MAP_SIZE, persp=False)
+    if depth_provider is None:
+        smap, _sidx = vis.depth_buffer(tris, M, MAP_SIZE, MAP_SIZE, persp=False)
+    else:
+        smap, _sidx, _metrics = depth_provider(tris, M, MAP_SIZE, MAP_SIZE, False)
     return M, texel, smap
 
 
 def ground_shadow(view, light: np.ndarray, reach: float = 4.0, pack=None,
-                  at=(0.5, 0.5)) -> np.ndarray:
+                  at=(0.5, 0.5), depth_provider=None) -> np.ndarray:
     """(H, W) bools: the background pixels where the view sees the level
     ground (:func:`ground_level`), no farther than ``reach`` times the
     model's size from it, and the model shades it."""
@@ -161,14 +164,15 @@ def ground_shadow(view, light: np.ndarray, reach: float = 4.0, pack=None,
     hit &= np.linalg.norm(P[:, :2] - centre[:2], axis=1) < reach * size
     if not hit.any():
         return out
-    M, texel, smap = pack if pack is not None else shadow_map(tris, L)
+    M, texel, smap = pack if pack is not None else shadow_map(
+        tris, L, depth_provider=depth_provider)
     P = P[hit] + np.array([0.0, 0.0, 2.0 * texel]) + L * texel
     out[rows[hit], cols[hit]] = _blocked(P, M, smap)
     return out
 
 
 def cast_shadow(view, normals: np.ndarray, light: np.ndarray, pack=None,
-                at=(0.5, 0.5)) -> np.ndarray:
+                at=(0.5, 0.5), depth_provider=None) -> np.ndarray:
     """(H, W) bools of the view: the model's pixels the light does not reach
     because something stands between them and it. ``normals``: per
     triangle, turned toward the eye."""
@@ -177,7 +181,8 @@ def cast_shadow(view, normals: np.ndarray, light: np.ndarray, pack=None,
     if not len(tris):
         return shadow
     L = light / max(np.linalg.norm(light), 1e-12)
-    M, texel, smap = pack if pack is not None else shadow_map(tris, L)
+    M, texel, smap = pack if pack is not None else shadow_map(
+        tris, L, depth_provider=depth_provider)
     P, rows, cols = pixel_points(view, index, normals, tris, at)
     if not len(P):
         return shadow

@@ -1,0 +1,107 @@
+name: Croquis checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  cpu:
+    name: CPython, Blender CPU, and package checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install pinned development dependencies
+        run: python -m pip install -r requirements/dev.txt
+      - name: Download and verify Blender 5.3.0
+        shell: pwsh
+        run: |
+          $base = 'https://download.blender.org/release/Blender5.3'
+          $archive = 'blender-5.3.0-windows-x64.zip'
+          $zip = Join-Path $env:RUNNER_TEMP $archive
+          $checksumFile = Join-Path $env:RUNNER_TEMP 'blender-5.3.0.sha256'
+          Invoke-WebRequest "$base/$archive" -OutFile $zip
+          Invoke-WebRequest "$base/blender-5.3.0.sha256" -OutFile $checksumFile
+          $officialLine = Get-Content $checksumFile | Where-Object { $_ -match "\s$([regex]::Escape($archive))$" } | Select-Object -First 1
+          $official = ($officialLine -split '\s+')[0]
+          if ($official -notmatch '^[a-fA-F0-9]{64}$') { throw 'Missing official archive checksum' }
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $official.ToLowerInvariant()) { throw "Blender SHA-256 mismatch: official=$official actual=$actual" }
+          $install = Join-Path $env:RUNNER_TEMP 'blender-5.3.0'
+          Expand-Archive -LiteralPath $zip -DestinationPath $install
+          $exe = Get-ChildItem -LiteralPath $install -Filter blender.exe -Recurse | Select-Object -First 1
+          if (-not $exe) { throw 'The verified archive contains no blender.exe' }
+          "BLENDER_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          & $exe.FullName --version
+      - name: Run CPython and Blender core contracts
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite core
+      - name: Run Blender regressions and translations
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite blender
+      - name: Compare CPU output with frozen reference
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite visual
+      - name: Build extension package
+        shell: pwsh
+        run: python tools/build.py --blender "$env:BLENDER_EXE"
+      - name: Upload check artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: croquis-cpu-checks
+          path: |
+            build/checks/**
+            build/croquis-*.zip
+          retention-days: 14
+
+  gpu-vulkan:
+    name: Physical GPU Vulkan checks
+    concurrency:
+      group: croquis-gpu-vulkan-${{ github.ref }}
+      cancel-in-progress: false
+    # Intentionally manual or trusted-main-only: fork PR code must not execute
+    # on the dedicated machine with a physical GPU.
+    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: [self-hosted, Windows, X64, blender-5.3, gpu-vulkan]
+    env:
+      BLENDER_EXE: ${{ vars.BLENDER_53_EXE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Require Vulkan GPU runner
+        shell: pwsh
+        run: |
+          if (-not $env:BLENDER_EXE -or -not (Test-Path -LiteralPath $env:BLENDER_EXE)) {
+            throw 'Set repository variable BLENDER_53_EXE to Blender 5.3 on the dedicated GPU runner.'
+          }
+          & $env:BLENDER_EXE --version
+      - name: Run real GPU smoke
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite gpu --backend vulkan
+      - name: Compare GPU passes and F12 on OpenGL
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite gpu --backend opengl
+      - name: Install and render packaged extension
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite package --backend vulkan
+      - name: Validate windowed viewport lifecycle
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite viewport --backend vulkan
+      - name: Measure full camera and shared-mesh edit matrices
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: python tools/check.py --blender "$env:BLENDER_EXE" --suite performance --backend vulkan --timeout 1200
+      - name: Upload GPU artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: croquis-gpu-vulkan-checks
+          path: build/checks/**
+          retention-days: 14

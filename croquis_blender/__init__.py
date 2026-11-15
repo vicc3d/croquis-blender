@@ -3,16 +3,27 @@
 """Croquis for Blender: the camera's view as an architect's freehand
 sketch. The drawing lives in ``core``; the rest of this package reads the
 scene for it, shows the panel and saves the result."""
-from . import i18n, ops, props, styles, ui
+_modules = None
 
-_modules = (i18n, styles, props, ops, ui)
+
+def _integration_modules():
+    """Load Blender-facing modules only when the add-on is registered.
+
+    Keeping package import inert lets the drawing core be used and tested in
+    ordinary CPython without importing ``bpy``.
+    """
+    global _modules
+    if _modules is None:
+        from . import engine, i18n, ops, props, scene_view, styles, ui
+        _modules = (i18n, scene_view, styles, props, ops, ui, engine)
+    return _modules
 
 
 def register() -> None:
-    for m in _modules:
+    for m in _integration_modules():
         m.register()
 
 
 def unregister() -> None:
-    for m in reversed(_modules):
+    for m in reversed(_integration_modules()):
         m.unregister()

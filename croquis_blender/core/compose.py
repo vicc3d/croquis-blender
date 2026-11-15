@@ -31,7 +31,7 @@ class Composition:
     ground: bool = False
 
 
-def subject_mask(index: np.ndarray, tris: np.ndarray) -> np.ndarray:
+def subject_mask(index: np.ndarray, tris: np.ndarray, normals=None) -> np.ndarray:
     """The pixels of the subject: the model without its ground, when it has
     one (its largest horizontal plane, if it takes a good part of the
     view). A ground would pull the middle of the drawing away from what
@@ -40,7 +40,7 @@ def subject_mask(index: np.ndarray, tris: np.ndarray) -> np.ndarray:
     if not model.any() or not len(tris):
         return model
     from .marker import triangle_normals
-    n = triangle_normals(tris)
+    n = triangle_normals(tris) if normals is None else normals
     level = np.abs(n[:, 2]) > 0.97
     height = np.round(tris[:, 0, 2] * 50.0).astype(np.int64)
     ix = np.where(model, index, 0)
@@ -70,7 +70,7 @@ def subject_box(index: np.ndarray):
     return cx, cy, rx, ry
 
 
-def fade_map(subject: np.ndarray, scale: float, seed: int = 61) -> np.ndarray:
+def fade_map(subject: np.ndarray, scale: float, seed: int = 61, wander=None) -> np.ndarray:
     """(H, W) 0..1: how much of the colour stays at each pixel. Whole over
     the subject and a margin round it, thinning out past that, to a limit
     that wanders."""
@@ -83,7 +83,7 @@ def fade_map(subject: np.ndarray, scale: float, seed: int = 61) -> np.ndarray:
     rx, ry = rx * 1.35 + 30 * scale, ry * 1.25 + 30 * scale
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
     d = np.hypot((xx - cx) / rx, (yy - cy) / ry)
-    wander = _noise((h, w), 90.0 * scale, seed)
+    wander = _noise((h, w), 90.0 * scale, seed) if wander is None else wander
     return np.clip((1.1 - d) / 0.45 + (wander - 0.5) * 0.7, 0.0, 1.0)
 
 

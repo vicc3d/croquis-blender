@@ -216,7 +216,8 @@ def _clip_to_frame(ax, ay, bx, by, width: int, height: int, margin: float = 1.0)
     return t0, t1, keep & (t0 <= t1)
 
 
-def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp):
+def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp,
+                    sample_visibility=None, zbuf=None):
     """The visible pieces of a batch of screen segments sampled ``n`` times
     each: ``(segs (k, 4), mid (k, 3))``, the middle sample's x, y, q."""
     ids = np.repeat(np.arange(len(n)), n)
@@ -233,10 +234,13 @@ def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp):
         on &= sq > 0
     np.clip(ix, 0, width - 1, out=ix)
     np.clip(iy, 0, height - 1, out=iy)
-    behind = far3[iy, ix]
+    if sample_visibility is None:
+        behind = far3[iy, ix]
+        visible = on & (sq + (_IN_FRONT * np.abs(sq) + 1e-12) >= behind)
+        del behind
+    else:
+        visible = sample_visibility(sx, sy, sq, on, zbuf, width, height, persp)
     del ix, iy
-    visible = on & (sq + (_IN_FRONT * np.abs(sq) + 1e-12) >= behind)
-    del behind
     # Close one- and two-sample gaps (a pixel the rasteriser gave to a
     # neighbour), then the runs are the visible pieces.
     s0, e0 = _runs(~visible & on, ids)
@@ -256,7 +260,7 @@ def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp):
 
 
 def visible_lines(geom, camera, width: int, height: int, step: float = 1.0,
-                  zbuf=None):
+                  zbuf=None, sample_visibility=None):
     """The visible parts of the view's edges, as ``(segs, outline)``: segs
     (N, 4) in pixels (x0, y0, x1, y1), outline (N,) True where the model
     ends on one side of the line. ``zbuf``: :func:`depth_buffer`'s, when
@@ -269,11 +273,13 @@ def visible_lines(geom, camera, width: int, height: int, step: float = 1.0,
     # The farthest surface in each pixel's 3×3: an occluder must cover the
     # whole neighbourhood to hide an edge (an edge's own pixels straddle
     # its faces).
-    pad = np.pad(zbuf, 1, mode="constant", constant_values=-np.inf)
-    far3 = np.full_like(zbuf, np.inf)
-    for dy in range(3):
-        for dx in range(3):
-            np.minimum(far3, pad[dy:dy + height, dx:dx + width], out=far3)
+    far3 = None
+    if sample_visibility is None:
+        pad = np.pad(zbuf, 1, mode="constant", constant_values=-np.inf)
+        far3 = np.full_like(zbuf, np.inf)
+        for dy in range(3):
+            for dx in range(3):
+                np.minimum(far3, pad[dy:dy + height, dx:dx + width], out=far3)
 
     E = edges_of_view(geom, camera)
     if not len(E):
@@ -305,7 +311,8 @@ def visible_lines(geom, camera, width: int, height: int, step: float = 1.0,
         hi = max(hi, lo + 1)
         sl = slice(lo, hi)
         parts.append(_visible_pieces(ax[sl], ay[sl], aq[sl], bx[sl], by[sl], bq[sl],
-                                     n[sl], far3, width, height, persp))
+                                     n[sl], far3, width, height, persp,
+                                     sample_visibility, zbuf))
         lo = hi
     if not parts:
         return np.empty((0, 4)), np.zeros(0, dtype=bool)
@@ -326,6 +333,18 @@ def visible_lines(geom, camera, width: int, height: int, step: float = 1.0,
 
     outline = side(1.0) | side(-1.0)
     return segs, outline
+
+
+def _cell_groups(cells):
+    """Lexicographic row groups without a structured-array sort when safe."""
+    lo, hi = cells.min(axis=0), cells.max(axis=0)
+    spans = [int(hi[k]) - int(lo[k]) + 1 for k in range(2)]
+    if spans[0] * spans[1] <= np.iinfo(np.int64).max:
+        keys = (cells[:, 0] - lo[0]) * spans[1] + (cells[:, 1] - lo[1])
+        _, node, count = np.unique(keys, return_inverse=True, return_counts=True)
+    else:
+        _, node, count = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+    return node.reshape(-1), count
 
 
 def merge_collinear(segs: np.ndarray, outline: np.ndarray, tol: float,
@@ -352,9 +371,7 @@ def merge_collinear(segs: np.ndarray, outline: np.ndarray, tol: float,
     # either side of a cell border still meet in one of them.
     for shift in (0.0, 0.5):
         cells = np.floor(P / tol + shift).astype(np.int64)
-        _u, node, count = np.unique(cells, axis=0, return_inverse=True,
-                                    return_counts=True)
-        node = node.reshape(-1)
+        node, count = _cell_groups(cells)
         pairs = np.nonzero(count[node] == 2)[0]
         order = pairs[np.argsort(node[pairs], kind="stable")]
         e1, e2 = order[0::2], order[1::2]

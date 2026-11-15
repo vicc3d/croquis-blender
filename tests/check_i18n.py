@@ -31,6 +31,7 @@ for op in ("draw", "save", "style_save", "style_delete"):
         if p.type == "ENUM":
             for it in p.enum_items: found |= {it.name, it.description}
 found -= {"", "Name", "Unique name used in the code and scripting, can be re-defined in Python sub-classes if needed"}
+found.add('Transparent film')
 same_ok = {"Croquis", "S", "M", "L", "PNG", "PDF", "Kraft", "Diagonal", "Format", "Style", "Estilo"}
 bad = False
 prefs = bpy.context.preferences.view

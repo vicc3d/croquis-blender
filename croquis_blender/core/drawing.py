@@ -10,6 +10,9 @@ layers go down as on paper: the sheet, the marker, the ink.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
+from typing import Callable
+
 import numpy as np
 
 from . import compose as cp
@@ -29,11 +32,33 @@ INK = (29, 26, 23)               # not black: a warm dark ink
 MAX_BUFFER_WIDTH = 2000
 
 
+@dataclass(frozen=True)
+class RenderProviders:
+    """Optional operations used by a staged renderer; omitted operations use CPU defaults.
+
+    Callbacks follow the signatures of their corresponding core functions,
+    except ``fill``, which returns an opaque backend-owned fill or None.
+    """
+
+    depth: Callable[..., object] | None = None
+    fill: Callable[..., object] | None = None
+    shadow_depth: Callable[..., object] | None = None
+    shadow_sample: Callable[..., object] | None = None
+    face_values: Callable[..., object] | None = None
+    paper: Callable[..., object] | None = None
+    subject_mask: Callable[..., object] | None = None
+    fade: Callable[..., object] | None = None
+    line_strokes: Callable[..., object] | None = None
+    construction_strokes: Callable[..., object] | None = None
+    simplify: Callable[..., object] | None = None
+
+
 class View:
     """What one view of the model gives the drawing, at the buffer's size
     (``scale`` = buffer pixels per drawing pixel)."""
 
-    def __init__(self, viewport, width: int, height: int) -> None:
+    def __init__(self, viewport, width: int, height: int, depth_provider=None,
+                 visibility_provider=None) -> None:
         cam = viewport.camera
         self.width, self.height = width, height
         self.scale = min(1.0, MAX_BUFFER_WIDTH / max(1, width))
@@ -50,10 +75,16 @@ class View:
             self.tris = np.asarray(self.geom[0], dtype=np.float64).reshape(-1, 3, 3)
             self.colour = self.tone = None
         self.M = vis.clip_matrix(cam)
-        self.zbuf, self.index = vis.depth_buffer(self.tris, self.M, self.bw,
-                                                 self.bh, bool(cam.perspective))
+        if depth_provider is None:
+            self.zbuf, self.index = vis.depth_buffer(
+                self.tris, self.M, self.bw, self.bh, bool(cam.perspective))
+            self.depth_metrics = {"depth": "cpu_reference"}
+        else:
+            self.zbuf, self.index, self.depth_metrics = depth_provider(
+                self.tris, self.M, self.bw, self.bh, bool(cam.perspective))
         segs, outline = vis.visible_lines(self.geom, cam, self.bw, self.bh,
-                                          zbuf=self.zbuf)
+                                          zbuf=self.zbuf,
+                                          sample_visibility=visibility_provider)
         segs, outline = vis.merge_collinear(segs, outline, tol=1.5)
         self.segs = segs / self.scale
         self.outline = outline
@@ -81,7 +112,8 @@ def _resize(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
     return resize_array(rgb, width, height)
 
 
-def shade_maps(view: View, style: mk.MarkerStyle) -> dict:
+def shade_maps(view: View, style: mk.MarkerStyle, shadow_depth_provider=None,
+               shadow_sample_provider=None, face_values_provider=None) -> dict:
     """What the light does to the view, at the buffer's size: ``values``
     (0 lit, 1 turned, 2 away, 3 cast shadow, -1 nothing; the shadows on
     the ground under the model too), ``plane`` ids (the ground's is the
@@ -89,20 +121,22 @@ def shade_maps(view: View, style: mk.MarkerStyle) -> dict:
     natural hand, or zeros), ``colour`` (a marker per pixel, or None) and
     ``tone`` (the material's lightness per pixel, or None)."""
     light = mk.light_direction(view.camera, view.scene, style.light)
-    values, plane, normals, plane_of = mk.face_values(view.index, view.tris,
-                                                      view.camera, light)
+    face_values = face_values_provider or mk.face_values
+    values, plane, normals, plane_of = face_values(view.index, view.tris,
+                                                  view.camera, light)
     n_planes = int(plane_of.max()) + 1 if len(plane_of) else 0
     if style.shadows and len(view.tris):
-        pack = sh.shadow_map(view.tris, light)
+        pack = sh.shadow_map(view.tris, light, depth_provider=shadow_depth_provider)
         # Each shadow looked at four points of a pixel and settled within
         # where it falls (the model, the ground): no moiré of dots where a
         # railing's bars cast stripes finer than the pixels.
         model = view.index >= 0
-        cast = sh.settled(lambda at: sh.cast_shadow(view, normals, light, pack, at),
-                          model)
+        if shadow_sample_provider is not None:
+            cast, ground = shadow_sample_provider(view, normals, light, pack)
+        else:
+            cast = sh.settled(lambda at: sh.cast_shadow(view, normals, light, pack, at), model)
+            ground = sh.settled(lambda at: sh.ground_shadow(view, light, pack=pack, at=at), ~model)
         values = np.where(cast & (values >= 0), 3, values).astype(np.int8)
-        ground = sh.settled(lambda at: sh.ground_shadow(view, light, pack=pack, at=at),
-                            ~model)
         values = np.where(ground, 3, values).astype(np.int8)
         plane = np.where(ground, n_planes, plane)
     colour = tone = None
@@ -270,12 +304,13 @@ def page_size(fmt: str, dpi: int, landscape: bool) -> tuple:
     return int(round(w / 25.4 * dpi)), int(round(h / 25.4 * dpi))
 
 
-def render(viewport, style: st.LineStyle, width: int, view: View | None = None,
+def render_steps(viewport, style: st.LineStyle, width: int, view: View | None = None,
            marker: mk.MarkerStyle | None = None,
            composition: cp.Composition | None = None,
            paper_kind: str = "cream", paper_image: str = "",
            page: tuple | None = None, transparent: bool = False,
-           opacity: float = 0.0) -> Layers:
+           opacity: float = 0.0,
+           providers: RenderProviders | None = None) -> Layers:
     """The current view as a freehand drawing, as its :class:`Layers`:
     ``width`` pixels wide (the height follows the view), on a sheet that
     size, or centred on a ``page`` = (width, height) sheet. Paper, the fill
@@ -286,43 +321,86 @@ def render(viewport, style: st.LineStyle, width: int, view: View | None = None,
     background. ``transparent``: on clear film (:meth:`Layers.rgba`), the
     model see-through where it is white, or as far as ``opacity`` (0..1)
     says, on its paper, hiding what lies behind it."""
+    providers = providers if providers is not None else RenderProviders()
     width, height = drawing_size(viewport.camera, width)
-    view = view if view is not None else View(viewport, width, height)
+    view = view if view is not None else View(
+        viewport, width, height, depth_provider=providers.depth)
     comp = composition if composition is not None else cp.Composition(
         unfinished=False, construction=False, ground=False)
     pw, ph = page if page is not None else (width, height)
     ox, oy = (pw - width) // 2, (ph - height) // 2
-    sheet = pp.make(paper_kind, pw, ph, image=paper_image)
-    subject = cp.subject_mask(view.index, view.tris) \
+    sheet = (providers.paper or pp.make)(paper_kind, pw, ph, image=paper_image)
+    yield 'paper'
+    subject = (providers.subject_mask or cp.subject_mask)(view.index, view.tris) \
         if (comp.unfinished or comp.ground) else None
-    fade = (cp.fade_map(subject, view.bh / st.REFERENCE_HEIGHT)
+    yield 'subject'
+    fade = ((providers.fade or cp.fade_map)(subject, view.bh / st.REFERENCE_HEIGHT)
             if comp.unfinished else None)
-    maps = fill = None
+    yield 'fade'
+    maps = fill = fill_texture = None
     if marker is not None and (marker.enabled or marker.hatching) and len(view.tris):
-        maps = shade_maps(view, marker)
+        maps = shade_maps(view, marker, shadow_depth_provider=providers.shadow_depth,
+                          shadow_sample_provider=providers.shadow_sample,
+                          face_values_provider=providers.face_values)
+        yield 'shading'
         if marker.enabled:
-            fill = fill_layer(view, marker, maps, fade)
+            if providers.fill is None:
+                fill = fill_layer(view, marker, maps, fade)
+            else:
+                fill_texture = providers.fill(view, marker, maps, fade)
+                if fill_texture is None:
+                    fill = fill_layer(view, marker, maps, fade)
+        yield 'fill'
     # Fine detail where lines crowd, as a hand would: fewer, lighter.
-    segs, outline, weight = st.simplify(view.segs, view.outline, height)
+    segs, outline, weight = (providers.simplify or st.simplify)(view.segs, view.outline, height)
     kinds = outline if style.profile_scale != 1.0 else None
     strokes = []
     lines = style.width > 0
     if comp.construction and lines:
-        strokes += cp.construction_strokes(view.segs, height, width, style.hand,
+        strokes += (providers.construction_strokes or cp.construction_strokes)(view.segs, height, width, style.hand,
                                            index=view.index, to_buffer=view.scale)
+    yield 'construction'
     if comp.ground:
         strokes += cp.ground_strokes(view, height, style.hand)
+    yield 'ground'
     if maps is not None and marker.hatching:
         shade = hatch.hatch_strokes(maps, marker, view.scale, height, style.hand)
         if fade is not None:
             shade = cp.thin_out(shade, fade, view.scale)
         strokes += shade
+    yield 'hatching'
     if lines:
-        strokes += st.strokes_for(segs, kinds, style, height, weight)
+        strokes += (providers.line_strokes or st.strokes_for)(segs, kinds, style, height, weight)
+    yield 'lines'
     if ox or oy:
         shift = np.array([ox, oy], dtype=np.float64)
         strokes = [st.Stroke(s.outline + shift, s.opacity) for s in strokes]
     solid = (resize_array((view.index >= 0)[:, :, None].astype(np.float64),
                           width, height)[:, :, 0] * min(max(opacity, 0.0), 1.0)
              if transparent and opacity > 0 else None)
-    return Layers(sheet, fill, strokes, (ox, oy), (width, height), transparent, solid)
+    layers = Layers(sheet, fill, strokes, (ox, oy), (width, height), transparent, solid)
+    if fill_texture is not None:
+        layers.gpu_fill_texture = fill_texture
+    return layers
+
+
+def render(*args, **kwargs) -> Layers:
+    """Complete the shared staged renderer for CPU drawing and exports.
+
+    Accept the original provider keywords for existing callers. New callers can
+    pass one ``RenderProviders`` instance instead.
+    """
+    names = ("depth", "fill", "shadow_depth", "shadow_sample", "face_values",
+             "paper", "subject_mask", "fade", "line_strokes",
+             "construction_strokes", "simplify")
+    legacy = {name: kwargs.pop(name + "_provider") for name in names
+              if name + "_provider" in kwargs}
+    if legacy:
+        providers = kwargs.pop("providers", None)
+        kwargs["providers"] = replace(providers or RenderProviders(), **legacy)
+    steps = render_steps(*args, **kwargs)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as completed:
+            return completed.value

@@ -63,9 +63,8 @@ def camera_for(context, source: str):
 def draw(context, settings=None, width: int | None = None):
     """The drawing of the view as Croquis's layers, and how long it took.
     Raises ``ValueError`` when there is nothing to draw from."""
-    from .core import drawing
     from .core import paper as pp
-    from .core import presets as ps
+    from .rendering import CpuRenderer, RenderRequest
     s = props.settings_dict(settings or context.scene.croquis)
     camera, why = camera_for(context, (settings or context.scene.croquis).source)
     if camera is None:
@@ -77,11 +76,11 @@ def draw(context, settings=None, width: int | None = None):
     pp.IMAGE_READER = _read_image
     if width is None:
         width = s["size"] or s["custom_width"]
-    layers = drawing.render(
-        view_src, ps.line_style(s), width, marker=ps.marker_style(s),
-        composition=ps.composition(s), paper_kind=s["paper"],
-        paper_image=bpy.path.abspath(s["paper_image"]) if s["paper_image"] else "",
-        transparent=context.scene.render.film_transparent, opacity=s["opacity"] / 100.0)
+    s["paper_image"] = bpy.path.abspath(s["paper_image"]) if s["paper_image"] else ""
+    layers, _passes, _timings = CpuRenderer().render(
+        view_src, RenderRequest(width=width,
+                                transparent=context.scene.render.film_transparent,
+                                purpose="export", settings=s), s)
     return layers, time.perf_counter() - t
 
 

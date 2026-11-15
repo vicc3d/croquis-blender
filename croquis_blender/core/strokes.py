@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -179,6 +180,16 @@ def chains(n: int, pairs: np.ndarray) -> np.ndarray:
             return label
 
 
+@lru_cache(maxsize=512)
+def _stroke_basis(k):
+    u = np.linspace(0.0, 1.0, k)
+    bow = np.sin(math.pi * u)
+    swell = bow ** .6
+    for array in (u, bow, swell):
+        array.setflags(write=False)
+    return u, bow, swell
+
+
 def _centreline(a, b, rng: random.Random, style: LineStyle, s: float,
                 over_a: float, over_b: float):
     """Points along the hand's path from a to b (extended by the overshoot
@@ -199,17 +210,17 @@ def _centreline(a, b, rng: random.Random, style: LineStyle, s: float,
     start = a - t_rot * over_a
     total = length + over_a + over_b
     k = max(3, int(total / (6.0 * s)) + 1)
-    u = np.linspace(0.0, 1.0, k)
+    u, bow_basis, _ = _stroke_basis(k)
     # A bow over the whole stroke plus a slower and a quicker waver; the
     # bow grows with the length (a long line in one go curves more).
     bow = rng.uniform(-1.0, 1.0) * h * (0.4 * s + 0.006 * total)
     wav = h * 0.55 * s
     f1, f2 = rng.uniform(1.2, 2.2), rng.uniform(3.5, 6.0)
     p1, p2 = rng.uniform(0, math.tau), rng.uniform(0, math.tau)
-    off = (bow * np.sin(math.pi * u)
+    off = (bow * bow_basis
            + wav * np.sin(math.tau * f1 * u + p1)
            + 0.5 * wav * np.sin(math.tau * f2 * u + p2))
-    pts = start[None, :] + np.outer(u * total, t_rot) + np.outer(off, n_rot)
+    pts = start[None, :] + (u * total)[:, None] * t_rot + off[:, None] * n_rot
     return pts, t_rot, n_rot
 
 
@@ -218,18 +229,21 @@ def _ribbon(pts: np.ndarray, width: float, rng: random.Random,
     """The outline of a stroke of ``width`` along ``pts``: thicker in the
     middle, thinner at the ends (``taper`` = width kept at the very ends)."""
     k = len(pts)
-    u = np.linspace(0.0, 1.0, k)
-    swell = taper + (1.0 - taper) * np.sin(math.pi * u) ** 0.6
+    u, _, swell_basis = _stroke_basis(k)
+    swell = taper + (1.0 - taper) * swell_basis
     grain = 1.0 + 0.12 * np.sin(math.tau * rng.uniform(2, 5) * u
                                 + rng.uniform(0, math.tau))
     half = 0.5 * width * swell * grain
-    tang = np.gradient(pts, axis=0)
+    tang = np.empty_like(pts)
+    tang[0] = pts[1] - pts[0]
+    tang[-1] = pts[-1] - pts[-2]
+    tang[1:-1] = (pts[2:] - pts[:-2]) / 2.0
     norm = np.hypot(tang[:, 0], tang[:, 1])
     norm[norm < 1e-9] = 1.0
     nrm = np.stack([-tang[:, 1] / norm, tang[:, 0] / norm], axis=1)
     left = pts + nrm * half[:, None]
     right = pts - nrm * half[:, None]
-    return np.vstack([left, right[::-1]])
+    return np.concatenate((left, right[::-1]), axis=0)
 
 
 #: Ink per area (line length over area, in 1/px at the reference height)

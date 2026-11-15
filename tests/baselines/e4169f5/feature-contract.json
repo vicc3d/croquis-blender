@@ -1,0 +1,74 @@
+{
+  "source_commit": "e4169f502bbdff1536ca54c0c9cb2f589bee5968",
+  "addon": {
+    "settings_pointer": "Scene.croquis",
+    "presets": [
+      "ink",
+      "grey_marker",
+      "colour_marker",
+      "watercolour",
+      "hatched",
+      "contrast",
+      "custom"
+    ],
+    "enums": {
+      "technique": ["marker", "watercolour", "ink"],
+      "light": ["classic", "sun"],
+      "materials": ["colour", "greys", "contrast", "none"],
+      "size": ["1600", "2400", "3600", "0"],
+      "source": ["camera", "view"],
+      "paper": ["cream", "white", "kraft", "grey", "tracing", "grid", "dots", "custom"]
+    },
+    "properties": {
+      "preset": {"type": "ENUM", "default": "colour_marker"},
+      "hand": {"type": "INT", "default": 60, "min": 0, "max": 100, "subtype": "PERCENTAGE"},
+      "outlines": {"type": "BOOLEAN", "default": true},
+      "twice": {"type": "BOOLEAN", "default": true},
+      "breaks": {"type": "BOOLEAN", "default": true},
+      "technique": {"type": "ENUM", "default": "marker"},
+      "light": {"type": "ENUM", "default": "classic"},
+      "shadows": {"type": "BOOLEAN", "default": true},
+      "materials": {"type": "ENUM", "default": "colour"},
+      "ink_texture": {"type": "BOOLEAN", "default": false},
+      "natural": {"type": "BOOLEAN", "default": false},
+      "hatching": {"type": "BOOLEAN", "default": false},
+      "hatch_along": {"type": "BOOLEAN", "default": true},
+      "hatch_turn": {"type": "INT", "default": 0, "min": -90, "max": 90},
+      "unfinished": {"type": "BOOLEAN", "default": true},
+      "construction": {"type": "BOOLEAN", "default": true},
+      "ground": {"type": "BOOLEAN", "default": false},
+      "opacity": {"type": "INT", "default": 0, "min": 0, "max": 100, "subtype": "PERCENTAGE"},
+      "weight": {"type": "INT", "default": 20, "min": 0, "max": 40},
+      "overshoot": {"type": "INT", "default": 100, "min": 0, "max": 200},
+      "offset": {"type": "INT", "default": 12, "min": 0, "max": 40},
+      "nib": {"type": "INT", "default": 26, "min": 10, "max": 60},
+      "strength": {"type": "INT", "default": 100, "min": 20, "max": 150},
+      "paper": {"type": "ENUM", "default": "cream"},
+      "paper_image": {"type": "STRING", "default": "", "subtype": "FILE_PATH"},
+      "size": {"type": "ENUM", "default": "2400"},
+      "custom_width": {"type": "INT", "default": 3000, "min": 400, "max": 12000, "subtype": "PIXEL"},
+      "source": {"type": "ENUM", "default": "camera"},
+      "show_fine": {"type": "BOOLEAN", "default": false}
+    },
+    "panels": {
+      "CROQUIS_PT_main": {
+        "parent": "",
+        "controls": ["preset", "source", "size", "draw", "save"],
+        "operators": ["croquis.style_save", "croquis.style_delete", "croquis.draw", "croquis.save"]
+      },
+      "CROQUIS_PT_line": {"parent": "CROQUIS_PT_main", "controls": ["hand", "outlines", "twice", "breaks"]},
+      "CROQUIS_PT_colour": {"parent": "CROQUIS_PT_main", "controls": ["technique", "light", "shadows", "materials"]},
+      "CROQUIS_PT_hatching": {"parent": "CROQUIS_PT_main", "controls": ["hatching", "hatch_along", "hatch_turn"]},
+      "CROQUIS_PT_composition": {"parent": "CROQUIS_PT_main", "controls": ["unfinished", "construction", "ground", "paper"]},
+      "CROQUIS_PT_fine": {"parent": "CROQUIS_PT_main", "controls": ["weight", "overshoot", "offset", "nib", "strength", "natural"]}
+    },
+    "conditional_controls": {
+      "custom_width": "s.size == '0'",
+      "ink_texture": "s.materials == 'contrast'",
+      "opacity": "clear",
+      "paper_image": "s.paper == 'custom'"
+    },
+    "operators": ["croquis.draw", "croquis.save", "croquis.style_save", "croquis.style_delete"],
+    "save_formats": ["PNG", "SVG", "PDF"]
+  }
+}

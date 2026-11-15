@@ -1,5 +1,13 @@
 # Croquis for Blender
 
+**Development 0.7.6 — Blender 5.3.0:** an experimental **Croquis GPU** render
+engine is now available for Rendered viewport and F12. Existing CPU drawing
+and vector exports are retained. See [GPU usage, tests and current limits](docs/development/gpu-renderer.md).
+
+The complete original Croquis panel is now in **Render Properties → Croquis**,
+including presets, line/technique/light/hatching/paper controls and drawing/export.
+See [panel parity and validation](docs/development/render-settings-parity.md).
+
 **[English](#english) · [Español](#español) · [Português](#português)**
 
 A Blender extension that draws the camera's view as an architect's
@@ -45,7 +53,7 @@ style and press a button.
 - **Large scenes:** fine detail is simplified as a hand would; a scene of
   1.7 million triangles draws in about 40 seconds.
 
-![The Croquis tab in Blender, next to the drawing](docs/img/blender-panel.jpg)
+![The original Croquis controls in Render Properties](docs/img/croquis-render-properties.png)
 
 ### Install
 
@@ -53,11 +61,11 @@ In Blender, **Edit ▸ Preferences ▸ Get Extensions**, look for *Croquis*
 (its page: [extensions.blender.org](https://extensions.blender.org/add-ons/croquis/)).
 Or download `croquis-blender-<version>.zip` from
 [Releases](https://github.com/vicc3d/croquis-blender/releases) and use
-**Install from Disk…** in the same place. Needs Blender 4.2 or later.
+**Install from Disk…** in the same place. This development version needs Blender 5.3 or later.
 
 ### Use
 
-Press **N** in the 3D viewport and open the **Croquis** tab. Choose a style,
+Open **Render Properties → Croquis**. Choose a style,
 draw from the **Camera** or from **This view**, pick a size and press
 **Draw the view**: the drawing opens in an image editor. **Save the
 drawing…** writes it as PNG, SVG in layers or PDF.
@@ -124,12 +132,12 @@ En Blender, **Edit ▸ Preferences ▸ Get Extensions**, busca *Croquis*
 (su página: [extensions.blender.org](https://extensions.blender.org/add-ons/croquis/)). O
 descarga `croquis-blender-<versión>.zip` desde
 [Releases](https://github.com/vicc3d/croquis-blender/releases) y usa
-**Install from Disk…** en el mismo lugar. Necesita Blender 4.2 o
+**Install from Disk…** en el mismo lugar. Esta versión necesita Blender 5.3 o
 posterior.
 
 ### Uso
 
-Pulsa **N** en la vista 3D y abre la pestaña **Croquis**. Elige un estilo,
+Abre **Propiedades de renderizado → Croquis**. Elige un estilo,
 dibuja desde la **Cámara** o desde **Esta vista**, elige el tamaño y pulsa
 **Dibujar la vista**: el dibujo se abre en un editor de imagen. **Guardar
 el dibujo…** lo guarda en PNG, SVG por capas o PDF.
@@ -183,12 +191,12 @@ No Blender, **Edit ▸ Preferences ▸ Get Extensions**, procure *Croquis*
 (sua página: [extensions.blender.org](https://extensions.blender.org/add-ons/croquis/)). Ou
 baixe `croquis-blender-<versão>.zip` em
 [Releases](https://github.com/vicc3d/croquis-blender/releases) e use
-**Install from Disk…** no mesmo lugar. Precisa do Blender 4.2 ou
+**Install from Disk…** no mesmo lugar. Esta versão precisa do Blender 5.3 ou
 posterior.
 
 ### Uso
 
-Pressione **N** na vista 3D e abra a aba **Croquis**. Escolha um estilo,
+Abra **Propriedades de renderização → Croquis**. Escolha um estilo,
 desenhe a partir da **Câmera** ou de **Esta vista**, escolha o tamanho e
 clique em **Desenhar a vista**: o desenho abre num editor de imagem.
 **Salvar o desenho…** salva em PNG, SVG em camadas ou PDF.
