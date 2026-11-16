@@ -16,7 +16,8 @@ class ViewportPresenter:
     def close(self):
         self._batch = self._shader = None
 
-    def draw(self, texture, scene=None, *, image_aspect=None, viewport_aspect=None):
+    def draw(self, texture, scene=None, *, image_aspect=None, viewport_aspect=None,
+             image_rect=None):
         import gpu
 
         if self._shader is None:
@@ -27,12 +28,13 @@ class ViewportPresenter:
             interface = gpu.types.GPUStageInterfaceInfo('croquis_present_uv')
             interface.smooth('VEC2', 'uv')
             info.vertex_out(interface)
-            info.push_constant('VEC2', 'image_scale')
+            info.push_constant('VEC4', 'image_rect')
             info.sampler(0, 'FLOAT_2D', 'image')
             info.fragment_out(0, 'VEC4', 'color')
             info.vertex_source('''void main() {
                 uv=position*0.5+0.5;
-                gl_Position=vec4(position*image_scale,0.0,1.0);
+                vec2 p=position*0.5+0.5;
+                gl_Position=vec4(mix(image_rect.xy,image_rect.zw,p),0.0,1.0);
             }''')
             info.fragment_source('''void main() {
                 vec4 c=texture(image,uv);
@@ -49,12 +51,13 @@ class ViewportPresenter:
         if image_aspect and viewport_aspect and image_aspect > 0 and viewport_aspect > 0:
             relative = image_aspect / viewport_aspect
             scale = (relative, 1.0) if relative < 1.0 else (1.0, 1.0 / relative)
+        rect = image_rect or (-scale[0], -scale[1], scale[0], scale[1])
         try:
             gpu.state.blend_set('ALPHA_PREMULT')
             gpu.state.depth_test_set('NONE')
             gpu.state.depth_mask_set(False)
             self._shader.bind()
-            self._shader.uniform_float('image_scale', scale)
+            self._shader.uniform_float('image_rect', rect)
             self._shader.uniform_sampler('image', texture)
             self._batch.draw(self._shader)
         finally:

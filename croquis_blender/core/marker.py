@@ -21,6 +21,8 @@ buffer of :mod:`.visibility`.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
+from threading import Lock
 from dataclasses import dataclass
 
 import numpy as np
@@ -38,6 +40,10 @@ COLOUR_MODES = ("colour", "greys", "contrast", "none")
 DARK_TONE, MID_TONE = 0.42, 0.68
 LIGHTS = ("classic", "sun")
 MEDIUMS = ("marker", "watercolour")
+_NOISE_CACHE_MAX_BYTES = 80 * 1024 * 1024
+_NOISE_CACHE = OrderedDict()
+_NOISE_CACHE_BYTES = 0
+_NOISE_CACHE_LOCK = Lock()
 
 
 @dataclass
@@ -225,6 +231,16 @@ def _shift(a: np.ndarray, dx: int, dy: int, fill) -> np.ndarray:
 
 def _noise(shape, cell: float, seed: int) -> np.ndarray:
     """Smooth noise in 0..1 with features about ``cell`` pixels wide."""
+    global _NOISE_CACHE_BYTES
+    shape = tuple(int(v) for v in shape)
+    cell = float(cell)
+    seed = int(seed)
+    key = (shape, cell, seed)
+    with _NOISE_CACHE_LOCK:
+        cached = _NOISE_CACHE.get(key)
+        if cached is not None:
+            _NOISE_CACHE.move_to_end(key)
+            return cached
     h, w = shape
     rng = np.random.default_rng(seed)
     gh, gw = int(h / cell) + 3, int(w / cell) + 3
@@ -238,7 +254,20 @@ def _noise(shape, cell: float, seed: int) -> np.ndarray:
     b = g[y0][:, x0 + 1]
     c = g[y0 + 1][:, x0]
     d = g[y0 + 1][:, x0 + 1]
-    return a * (1 - fx) * (1 - fy) + b * fx * (1 - fy) + c * (1 - fx) * fy + d * fx * fy
+    result = a * (1 - fx) * (1 - fy) + b * fx * (1 - fy) + c * (1 - fx) * fy + d * fx * fy
+    result.setflags(write=False)
+    if result.nbytes <= _NOISE_CACHE_MAX_BYTES:
+        with _NOISE_CACHE_LOCK:
+            prior = _NOISE_CACHE.get(key)
+            if prior is not None:
+                _NOISE_CACHE.move_to_end(key)
+                return prior
+            _NOISE_CACHE[key] = result
+            _NOISE_CACHE_BYTES += result.nbytes
+            while _NOISE_CACHE_BYTES > _NOISE_CACHE_MAX_BYTES and _NOISE_CACHE:
+                _old_key, old = _NOISE_CACHE.popitem(last=False)
+                _NOISE_CACHE_BYTES -= old.nbytes
+    return result
 
 
 def _marker_pass(soft: np.ndarray, angle_px: np.ndarray, plane: np.ndarray,
@@ -251,7 +280,10 @@ def _marker_pass(soft: np.ndarray, angle_px: np.ndarray, plane: np.ndarray,
     some fall short, some run past. ``skip``: the share of strokes left out,
     so the paper shows between them (a lit face done quickly)."""
     h, w = soft.shape
-    yy, xx = grid if grid is not None else np.mgrid[0:h, 0:w].astype(np.float64)
+    yy, xx = grid if grid is not None else (
+        np.arange(h, dtype=np.float64)[:, None],
+        np.arange(w, dtype=np.float64)[None, :],
+    )
     # Across the strokes: the coordinate normal to their direction.
     u = -xx * np.sin(angle_px) + yy * np.cos(angle_px)
     spacing = nib * 0.82
@@ -296,7 +328,7 @@ def colour_mode(style) -> str:
 def paint(base: np.ndarray, values: np.ndarray, plane: np.ndarray,
           angles: np.ndarray, style: MarkerStyle, scale: float,
           colour: np.ndarray | None = None, tone: np.ndarray | None = None,
-          jitter: np.ndarray | None = None) -> np.ndarray:
+          jitter: np.ndarray | None = None, *, _in_place: bool = False) -> np.ndarray:
     """Lay the markers on ``base`` (H, W, 3 floats 0..255): the colours
     first (``colour``: a marker index per pixel, -1 none), the greys over
     them; ``values`` 0 lit, 1 turned, 2 away, 3 cast shadow, -1 nothing;
@@ -317,24 +349,43 @@ def paint(base: np.ndarray, values: np.ndarray, plane: np.ndarray,
     mode = colour_mode(style)
     rough = _noise((h, w), 18.0 * scale, 11)
     r = max(1, int(round(3.0 * scale)))
-    out = base.copy()
+    # fill_layer owns its all-white scratch image and consumes the painted
+    # result immediately, so it can skip a second full-frame copy. Public
+    # callers keep the original non-mutating default.
+    out = base if _in_place else base.copy()
     nib = max(4.0, style.width * scale)
-    grid = np.mgrid[0:h, 0:w].astype(np.float64)
+    # Coordinates broadcast from two one-dimensional vectors. The old full
+    # meshgrid held two extra H×W float arrays for every render, although the
+    # marker arithmetic only needs row and column coordinates.
+    grid_y = np.arange(h, dtype=np.float64)[:, None]
+    grid_x = np.arange(w, dtype=np.float64)[None, :]
     streak = _noise((h, w), nib * 0.35, 5)
 
-    def lay(ind, tint, seed, turn, strength, skip=0.0):
+    def prepare(ind):
         rows = np.nonzero(ind.any(axis=1))[0]
         if not len(rows):
-            return
+            return None
         cols = np.nonzero(ind.any(axis=0))[0]
         # Only the box the fill takes, and a margin for its ragged edge.
         m = r + 2
         y0, y1 = max(0, rows[0] - m), min(h, rows[-1] + m + 1)
         x0, x1 = max(0, cols[0] - m), min(w, cols[-1] + m + 1)
         box = (slice(y0, y1), slice(x0, x1))
-        soft = _box_blur(ind[box], r) + (rough[box] - 0.5) * 0.25
+        # Keep the full-frame masks boolean.  Most of each mask is outside
+        # this box, so converting it to float before cropping needlessly
+        # allocates and writes another H×W array for every marker pass.
+        soft = _box_blur(ind[box].astype(np.float64), r) + (rough[box] - 0.5) * 0.25
+        return box, soft
+
+    def lay(ind, tint, seed, turn, strength, skip=0.0, prepared=None):
+        if prepared is None:
+            prepared = prepare(ind)
+        if prepared is None:
+            return
+        box, soft = prepared
+        ys, xs = box
         ink = _marker_pass(soft, angle_px[box] + turn, pl[box], nib, seed, skip,
-                           (grid[0][box], grid[1][box]), streak[box])
+                           (grid_y[ys], grid_x[:, xs]), streak[box])
         alpha = np.clip(ink * strength, 0.0, 1.0)[:, :, None]
         t = np.array(tint, dtype=np.float64)[None, None, :] / 255.0
         out[box] *= 1.0 - alpha * (1.0 - t)
@@ -347,30 +398,39 @@ def paint(base: np.ndarray, values: np.ndarray, plane: np.ndarray,
             # Where the light falls, the colour goes on lighter and quicker:
             # some strokes left out, the paper showing between them.
             lit = here & (vals == 0)
-            lay(lit.astype(np.float64), MARKERS[int(k)], 101 + int(k), -0.05,
+            lay(lit, MARKERS[int(k)], 101 + int(k), -0.05,
                 0.6, skip=0.4)
-            lay((here & ~lit).astype(np.float64), MARKERS[int(k)], 131 + int(k),
+            lay(here & ~lit, MARKERS[int(k)], 131 + int(k),
                 -0.05, 0.85)
     mid, dark = tone_masks(_shift(tone, dx, dy, -1.0) if tone is not None else None,
                            col, mode)
     if mid is not None:
         # The material's own tone: a dark one dark, a mid one grey, lit or not.
-        lay((mid | dark).astype(np.float64), LIGHT_GREY, 71, 0.03, 0.62 * style.strength)
-        lay(dark.astype(np.float64), DARK_GREY, 73, -0.08, 0.7 * style.strength)
-        lay(dark.astype(np.float64), DARK_GREY, 79, 0.1, 0.55 * style.strength)
+        lay(mid | dark, LIGHT_GREY, 71, 0.03, 0.62 * style.strength)
+        dark_prepared = prepare(dark)
+        lay(dark, DARK_GREY, 73, -0.08, 0.7 * style.strength,
+            prepared=dark_prepared)
+        lay(dark, DARK_GREY, 79, 0.1, 0.55 * style.strength,
+            prepared=dark_prepared)
     if mode == "contrast":
-        passes = [(lambda v: v == 2, CONTRAST_DARK, 37, 0.12),
-                  (lambda v: v == 2, CONTRAST_DARK, 41, -0.1),
-                  (lambda v: v == 3, CONTRAST_SHADOW, 53, 0.06),
-                  (lambda v: v == 3, CONTRAST_SHADOW, 59, -0.1)]
+        dark_value = vals == 2
+        shadow_value = vals == 3
+        passes = [(dark_value, CONTRAST_DARK, 37, 0.12),
+                  (dark_value, CONTRAST_DARK, 41, -0.1),
+                  (shadow_value, CONTRAST_SHADOW, 53, 0.06),
+                  (shadow_value, CONTRAST_SHADOW, 59, -0.1)]
     else:
-        passes = [(lambda v: (v == 1) | (v == 2), LIGHT_GREY, 21, 0.0),
-                  (lambda v: v == 2, DARK_GREY, 37, 0.12),
-                  (lambda v: v == 3, SHADOW_GREY, 53, 0.06),
-                  (lambda v: v == 3, SHADOW_GREY, 59, -0.1)]
-    for test, grey, seed, turn in passes:
-        ind = test(vals).astype(np.float64)
-        if not ind.any():
-            continue
-        lay(ind, grey, seed, turn, 0.62 * style.strength)
+        dark_value = vals == 2
+        shadow_value = vals == 3
+        passes = [((vals == 1) | dark_value, LIGHT_GREY, 21, 0.0),
+                  (dark_value, DARK_GREY, 37, 0.12),
+                  (shadow_value, SHADOW_GREY, 53, 0.06),
+                  (shadow_value, SHADOW_GREY, 59, -0.1)]
+    prepared_masks = {}
+    for ind, grey, seed, turn in passes:
+        key = id(ind)
+        if key not in prepared_masks:
+            prepared_masks[key] = prepare(ind)
+        lay(ind, grey, seed, turn, 0.62 * style.strength,
+            prepared=prepared_masks[key])
     return out

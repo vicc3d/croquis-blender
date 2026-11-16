@@ -29,6 +29,42 @@ class _GeometryCacheEntry:
     token: int = 0
 
 
+@dataclass(frozen=True)
+class LocalMeshAsset:
+    """Immutable local-space vertex/index payload shared by instances.
+
+    ``key`` identifies the evaluated local mesh and its cutout-filtered
+    triangle order. It deliberately excludes any object transform.
+    """
+
+    key: bytes
+    vertices: np.ndarray
+    triangles: np.ndarray
+
+    def __post_init__(self):
+        vertices = np.ascontiguousarray(self.vertices, dtype=np.float64)
+        triangles = np.ascontiguousarray(self.triangles, dtype=np.int32)
+        vertices.setflags(write=False)
+        triangles.setflags(write=False)
+        object.__setattr__(self, "vertices", vertices)
+        object.__setattr__(self, "triangles", triangles)
+
+
+@dataclass(frozen=True)
+class LocalMeshInstance:
+    """One local-mesh placement in the flattened world-triangle ordering."""
+
+    asset: LocalMeshAsset
+    matrix: np.ndarray
+    triangle_offset: int
+
+    def __post_init__(self):
+        matrix = np.array(self.matrix, dtype=np.float64, order="C", copy=True).reshape(4, 4)
+        matrix.setflags(write=False)
+        object.__setattr__(self, "matrix", matrix)
+        object.__setattr__(self, "triangle_offset", int(self.triangle_offset))
+
+
 # ---- Geometry ------------------------------------------------------------
 
 def _arr(coll, attr, n, width, dtype):
@@ -362,6 +398,38 @@ class GeometryCache:
         self.core_misses += 1
         self._store_core(core_key, fresh_core, fresh_signature)
         return fresh_core, fresh_signature
+
+    def local_asset(self, obj, mesh, cutouts=()):
+        """Return an already-captured local asset without reading Blender data.
+
+        The returned asset shares the cached vertex array. Its triangle index
+        array is filtered in the same order as the world-space capture when
+        cutouts are present. A cache miss returns ``None``; callers must not
+        treat this accessor as permission to capture or validate a mesh.
+        """
+        original = getattr(obj, "original", obj)
+        mesh_data = getattr(obj, "data", None)
+        data_id = self._ptr(getattr(mesh_data, "original", mesh_data)) if mesh_data else 0
+        mesh_id = self._ptr(mesh)
+        core_key = (data_id, mesh_id)
+        cached = self._core_entries.get(core_key)
+        if cached is None:
+            return None
+        core = cached.arrays
+        local_co, triangle_vertices, _triangle_materials, triangle_polygons, \
+            polygon_materials = core[:5]
+        cutout_key = tuple(sorted(int(slot) for slot in cutouts))
+        if cutout_key:
+            hidden = np.isin(polygon_materials, cutout_key)
+            if hidden.any() and len(triangle_vertices):
+                triangle_vertices = triangle_vertices[~hidden[triangle_polygons]]
+        key_digest = hashlib.sha256()
+        key_digest.update(cached.signature)
+        key_digest.update(repr(cutout_key).encode("ascii"))
+        # Retaining object-to-core bookkeeping is important if Blender later
+        # reports an object-level evaluated geometry update.
+        self._remember_object_core(self._ptr(original), core_key)
+        return LocalMeshAsset(key_digest.digest(), local_co, triangle_vertices)
 
     def invalidate_updates(self, updates):
         updates = tuple(updates)

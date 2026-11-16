@@ -261,6 +261,29 @@ check(linked_instances == 24,
       "linked fixture contains 24 objects sharing the mesh datablock")
 check(compare_views("linked instances", linked_view, linked_rebuilt),
       "linked-instance incremental capture equals a fresh geometry rebuild")
+check(linked_view.gpu_local_complete
+      and len(linked_view.gpu_local_instances) == linked_instances
+      and sum(len(instance.asset.triangles)
+              for instance in linked_view.gpu_local_instances) == len(linked_view),
+      "local instance table covers every linked world-space triangle")
+local_asset_keys = {instance.asset.key for instance in linked_view.gpu_local_instances}
+check(len(local_asset_keys) == 1,
+      "24 linked placements share one immutable local GPU asset")
+check(linked_view.snapshot.local_geometry_complete
+      and len(linked_view.snapshot.local_assets) == 1
+      and len(linked_view.snapshot.instances) == linked_instances
+      and np.shares_memory(linked_view.snapshot.triangles, linked_view._tris),
+      "SceneSnapshot preserves world arrays and deduplicated local instance metadata")
+local_order_matches = True
+for instance in linked_view.gpu_local_instances:
+    start = instance.triangle_offset
+    stop = start + len(instance.asset.triangles)
+    transformed_vertices = (instance.asset.vertices @ instance.matrix[:3, :3].T
+                            + instance.matrix[:3, 3])
+    expected_world = transformed_vertices[instance.asset.triangles]
+    local_order_matches &= np.array_equal(linked_view._tris[start:stop], expected_world)
+check(local_order_matches,
+      "local indexed triangles preserve flattened world-space face-ID ordering")
 check(linked_cache.core_misses == 1
       and linked_cache.core_hits == linked_instances - 1,
       "linked instances capture one owned local core and reuse it per instance")
@@ -269,6 +292,27 @@ check(linked_cache.core_signature_computations == 1,
 uncached_foreach_get_calls = linked_cache.core_foreach_get_calls * linked_instances
 check(linked_cache.core_foreach_get_calls < uncached_foreach_get_calls,
       "shared core reduces vertex/topology foreach_get capture calls")
+
+# Moving one placement changes only its matrix and world-space output. The
+# shared local asset remains resident and does not re-read evaluated mesh RNA.
+linked_objects[1].location.x += 0.31
+bpy.context.view_layer.update()
+depsgraph = bpy.context.evaluated_depsgraph_get()
+camera = sv.camera_from_object(camera_obj.evaluated_get(depsgraph), depsgraph, scene)
+transform_reads_before = linked_cache.core_foreach_get_calls
+transformed_linked_view = sv.BlenderView(bpy.context, depsgraph, camera,
+                                         cache=linked_cache)
+transformed_rebuilt_view = sv.BlenderView(bpy.context, depsgraph, camera,
+                                          cache=sv.GeometryCache())
+check(compare_views("linked instance transform", transformed_linked_view,
+                    transformed_rebuilt_view),
+      "one linked transform matches a cold world-space rebuild")
+check(transformed_linked_view.gpu_local_complete
+      and {instance.asset.key for instance in transformed_linked_view.gpu_local_instances}
+      == local_asset_keys,
+      "a linked transform keeps the same local asset identity")
+check(linked_cache.core_foreach_get_calls == transform_reads_before,
+      "a linked transform does not recapture the shared local mesh")
 
 # Budget the shared core plus one world-space instance, forcing the unified
 # LRU to evict one instance payload while retaining the reusable core.
@@ -566,6 +610,66 @@ check(all(not array.flags.writeable for array in
           (prep_cache.normals, prep_cache.centres, prep_cache.distances,
            prep_cache.positive, prep_cache.negative, *prep_cache.bounds)),
       "cached preparation arrays are immutable")
+
+# Exercise the persistent reset hooks in isolation from Blender's broader
+# undo stack and file state. Old snapshots own immutable data and remain safe;
+# the next capture must rebuild a new local asset from the changed mesh.
+lifecycle_cache = sv.GeometryCache()
+lifecycle_events = (
+    ("undo_post", bpy.app.handlers.undo_post, (None,)),
+    ("redo_post", bpy.app.handlers.redo_post, (None,)),
+    ("load_pre", bpy.app.handlers.load_pre, ()),
+)
+lifecycle_delta = 0.11
+for event_name, handler_list, args in lifecycle_events:
+    current_graph = bpy.context.evaluated_depsgraph_get()
+    current_camera = sv.camera_from_object(camera_obj.evaluated_get(current_graph),
+                                           current_graph, scene)
+    old_view = sv.BlenderView(bpy.context, current_graph, current_camera,
+                              cache=lifecycle_cache)
+    old_snapshot = old_view.snapshot
+    old_asset = old_snapshot.local_assets[0]
+    old_asset_keys = {asset.key for asset in old_snapshot.local_assets}
+    old_vertices = old_asset.vertices.copy()
+    old_revision = old_snapshot.revision
+    check(bool(lifecycle_cache._core_entries)
+          and old_snapshot.local_geometry_complete
+          and len(old_snapshot.instances) == sum(
+              obj.type == "MESH" for obj in scene.objects),
+          f"{event_name}: fixture has a cached local snapshot")
+    callback = next((fn for collection, fn in sv._cache_hooks
+                     if collection is handler_list), None)
+    check(callback is not None and callback in handler_list,
+          f"{event_name}: persistent geometry reset handler is registered")
+    if callback is None:
+        continue
+    callback(*args)
+    check(not lifecycle_cache._core_entries and not lifecycle_cache._world_entries,
+          f"{event_name}: local and world geometry caches are cleared")
+
+    model.data.vertices[0].co.x += lifecycle_delta
+    lifecycle_delta += 0.07
+    model.data.update()
+    bpy.context.view_layer.update()
+    current_graph = bpy.context.evaluated_depsgraph_get()
+    current_camera = sv.camera_from_object(camera_obj.evaluated_get(current_graph),
+                                           current_graph, scene)
+    rebuilt_snapshot_view = sv.BlenderView(bpy.context, current_graph, current_camera,
+                                           cache=lifecycle_cache)
+    fresh_snapshot_view = sv.BlenderView(bpy.context, current_graph, current_camera,
+                                         cache=sv.GeometryCache())
+    check(rebuilt_snapshot_view.snapshot.local_geometry_complete
+          and rebuilt_snapshot_view.snapshot.revision != old_revision
+          and {asset.key for asset in rebuilt_snapshot_view.snapshot.local_assets}
+          != old_asset_keys,
+          f"{event_name}: next snapshot reflects the changed local mesh")
+    check(compare_views(f"{event_name} snapshot rebuild", rebuilt_snapshot_view,
+                        fresh_snapshot_view),
+          f"{event_name}: rebuilt snapshot matches an uncached capture")
+    check(np.array_equal(old_asset.vertices, old_vertices)
+          and not old_asset.vertices.flags.writeable,
+          f"{event_name}: retained snapshot asset stays immutable after cache reset")
+    lifecycle_cache.clear()
 
 print("FAILURES:", len(failures))
 sys.exit(1 if failures else 0)

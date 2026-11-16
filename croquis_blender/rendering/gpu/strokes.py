@@ -504,8 +504,14 @@ class GpuStrokePass:
         return texture
 
     @staticmethod
-    def read(texture):
-        """Synchronously materialize final texture for F12/CPU export only."""
+    def read(texture, *, flip_y=True):
+        """Synchronously materialize final texture for F12/CPU export only.
+
+        By default the result is top-down for image consumers. Blender render
+        passes use bottom-up rows, so callers publishing a pass can keep the
+        texture's native row order and avoid a second full-frame flip copy.
+        """
         raw = texture.read()
-        return np.frombuffer(raw, dtype=np.float32).reshape(
-            texture.height, texture.width, 4)[::-1].copy()
+        pixels = np.frombuffer(raw, dtype=np.float32).reshape(
+            texture.height, texture.width, 4)
+        return pixels[::-1].copy() if flip_y else pixels.copy()

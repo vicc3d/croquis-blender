@@ -30,11 +30,19 @@ step = 0
 previous_frames = 0
 secondary = None
 shading_calls = []
+stale_publications = []
 publication_events = 0
 shading_phase = None
 shading_phase_started = None
 shading_frames_before = None
 style_pixels_before = None
+navigation_started = None
+navigation_edits = 0
+navigation_stale_before = 0
+navigation_published_stale_before = 0
+navigation_last_frames = 0
+navigation_published_during = 0
+navigation_stale_publication_index = 0
 original_view_draw = engine.CROQUIS_GPU.view_draw
 
 
@@ -47,7 +55,13 @@ def record_view_draw(self, context, depsgraph):
                           'frame_count': self._frame_count,
                           'generation': self._generation})
     result = original_view_draw(self, context, depsgraph)
-    publication_events += max(0, self._frame_count - before)
+    published = max(0, self._frame_count - before)
+    publication_events += published
+    if published and self._view_metrics.get('stale_frame_published'):
+        stale_publications.append({
+            'age_ms': self._view_metrics.get('frame_age_ms'),
+            'generation': self._generation,
+        })
     return result
 
 
@@ -98,11 +112,17 @@ def advance():
     global step, previous_frames, secondary, step_started, shading_phase
     global shading_phase_started, shading_frames_before
     global style_pixels_before
+    global navigation_started, navigation_edits, navigation_stale_before
+    global navigation_published_stale_before
+    global navigation_last_frames
+    global navigation_published_during, navigation_stale_publication_index
     try:
-        if time.monotonic() - started > 120:
+        now = time.monotonic()
+        if now - started > 120:
             raise TimeoutError(f'Viewport did not complete step {step}')
-        if time.monotonic() - step_started > 12:
+        if now - step_started > 12:
             raise TimeoutError(f'Viewport did not publish step {step} while idle')
+        region = next(r for r in area.regions if r.type == 'WINDOW')
         sessions = [e for e in engine._instances if not e._closed]
         completed = [e for e in sessions if e._view_texture is not None and e._job is None]
         total = sum(e._frame_count for e in sessions)
@@ -112,6 +132,38 @@ def advance():
             'shading_phase': shading_phase, 'view_draw_calls': len(shading_calls),
             'publication_events': publication_events}),
             encoding='utf-8')
+
+        # Simulate a short continuous camera gesture. The renderer should
+        # publish recent complete frames during the updates, then settle on
+        # the newest state without reducing resolution or quality.
+        if step == 1 and navigation_started is None:
+            navigation_started = now
+            navigation_stale_before = sum(
+                e._discarded_stale_frames for e in sessions)
+            navigation_published_stale_before = sum(
+                e._published_stale_frames for e in sessions)
+            navigation_last_frames = total
+            navigation_stale_publication_index = len(stale_publications)
+        if step == 1 and navigation_started is not None:
+            navigation_published_during += max(0, total - navigation_last_frames)
+            navigation_last_frames = total
+            if now - navigation_started < 2.0:
+                scene.camera.location.x += .002
+                bpy.context.view_layer.update()
+                area.tag_redraw()
+                navigation_edits += 1
+            else:
+                current_camera = scene_view.camera_from_object(
+                    scene.camera.evaluated_get(bpy.context.evaluated_depsgraph_get()),
+                    bpy.context.evaluated_depsgraph_get(), scene)
+                current_camera_key = engine.CROQUIS_GPU._camera_key(current_camera)
+                current_session = next((e for e in sessions if not e._closed), None)
+                if (current_session is not None
+                        and (current_session._job is not None
+                             or current_session._view_dirty
+                             or current_session._view_key is None
+                             or current_session._view_key[0] != current_camera_key)):
+                    return .02
 
         # Exercise native shading transitions without tagging the region from
         # this timer. Solid and Material Preview must not invoke Croquis draw;
@@ -175,8 +227,11 @@ def advance():
             finish()
             return None
 
+        if (step == 1 and navigation_started is not None
+                and now - navigation_started < 2.0):
+            return .02
         if not completed or total <= previous_frames:
-            return .1
+            return .02 if step == 1 and navigation_started is not None else .1
         previous_frames = total
         if step == 3:
             settings = props.settings_dict(scene.croquis)
@@ -223,6 +278,37 @@ def advance():
             }
             bpy.data.objects['Cube'].location.x += .35
         elif step == 1:
+            stale_discard_count = sum(e._discarded_stale_frames for e in sessions)
+            stale_published_count = sum(e._published_stale_frames for e in sessions)
+            stale_ages = [float(item['age_ms']) for item in
+                          stale_publications[navigation_stale_publication_index:]
+                          if item['age_ms'] is not None]
+            if (navigation_started is not None
+                    and (navigation_edits < 5 or navigation_published_during < 1
+                         or (stale_published_count > navigation_published_stale_before
+                             and not stale_ages)
+                         or (stale_ages and max(stale_ages) > 300.0))):
+                raise AssertionError(
+                    f'Camera updates did not exercise latest-state scheduling: '
+                    f'{navigation_edits=}, {stale_discard_count=}, '
+                    f'{navigation_stale_before=}, {stale_published_count=}, '
+                    f'{navigation_published_stale_before=}, '
+                    f'{navigation_published_during=}, {stale_ages=}')
+            report['cases'].append({
+                'step': 'continuous_camera_updates',
+                'status': 'passed',
+                'updates': navigation_edits,
+                'frames_published_during_gesture': navigation_published_during,
+                'stale_complete_frames_discarded': stale_discard_count-navigation_stale_before,
+                'stale_complete_frames_published': (
+                    stale_published_count-navigation_published_stale_before),
+                'stale_publication_ages_ms': stale_ages,
+                'quality': 'full',
+                'resolution': [region.width, region.height],
+                'published_frame_age_ms': max(
+                    (e._view_metrics.get('frame_age_ms', 0.0) for e in completed),
+                    default=0.0),
+            })
             material = bpy.data.materials.new('Viewport colour edit')
             material.use_nodes = True
             material.node_tree.nodes.get('Principled BSDF').inputs['Base Color'].default_value = (
@@ -263,7 +349,7 @@ def advance():
             return None
         step += 1
         step_started = time.monotonic()
-        return .1
+        return .02 if step == 1 and navigation_started is not None else .1
     except Exception as exc:
         report['error'] = repr(exc)
         report['traceback'] = traceback.format_exc()

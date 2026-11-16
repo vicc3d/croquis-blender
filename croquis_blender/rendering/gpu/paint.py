@@ -24,12 +24,23 @@ int src_index(ivec2 p) {
     if (s.x < 0 || s.x >= width || s.y < 0 || s.y >= height) return -1;
     return s.y * width + s.x;
 }
+float map_value(int i, int channel, float fallback) {
+    if (i < 0) return fallback;
+    if (resident_maps != 0) {
+        ivec2 p = ivec2(i % width, height - 1 - i / width);
+        return texelFetch(resident_face_maps, p, 0)[channel];
+    }
+    if (channel == 0) return values[i];
+    if (channel == 1) return planes[i];
+    if (channel == 2) return colours[i];
+    return tones[i];
+}
 float mask_at(int type, int marker, ivec2 p) {
     int i = src_index(p);
     if (i < 0) return 0.0;
-    int v = int(values[i]);
-    int c = int(colours[i]);
-    float t = tones[i];
+    int v = int(map_value(i, 0, -1.0));
+    int c = int(map_value(i, 2, -1.0));
+    float t = map_value(i, 3, -1.0);
     if (type == 1) return (c == marker && v == 0) ? 1.0 : 0.0;
     if (type == 2) return (c == marker && v != 0) ? 1.0 : 0.0;
     bool eligible = t >= 0.0 && (colour_mode != 0 || c < 0);
@@ -72,7 +83,7 @@ void main() {
     int x = int(gid.x), y = int(gid.y), i = y * width + x;
     vec3 factor = vec3(1.0);
     int plane_i = src_index(ivec2(x, y));
-    int pl = plane_i < 0 ? -1 : int(planes[plane_i]);
+    int pl = plane_i < 0 ? -1 : int(map_value(plane_i, 1, -1.0));
     int pcount = max(plane_count, 1);
     int ai = (pl >= 0 && pl < pcount) ? pl : pcount - 1;
     if (ink_mode != 0) {
@@ -292,6 +303,7 @@ void main() {
 def _shader(gpu):
     info = gpu.types.GPUShaderCreateInfo()
     info.local_group_size(8, 8, 1)
+    info.sampler(0, "FLOAT_2D", "resident_face_maps")
     for slot, name in enumerate(("values", "planes", "colours", "tones",
                                  "angle_trig", "roughness",
                                  "streaks", "fade_values", "layers", "output_values")):
@@ -302,7 +314,8 @@ def _shader(gpu):
                       ("INT", "layer_count"),
                       ("INT", "colour_mode"), ("INT", "has_fade"),
                       ("INT", "ink_mode"), ("INT", "ink_texture"),
-                      ("INT", "blur_radius_value"), ("INT", "ink_radius")):
+                      ("INT", "blur_radius_value"), ("INT", "ink_radius"),
+                      ("INT", "resident_maps")):
         info.push_constant(typ, name)
     for name in ("ink_strength", "spacing_hi", "spacing_lo",
                  "overlap_hi", "overlap_lo"):
@@ -529,6 +542,7 @@ class GpuPaintPass:
         self._wash_apply = None
         self._resources = []
         self._texture = None
+        self._empty_face_maps = None
         self._framebuffer = None
         self._batch = None
         self._size = None
@@ -568,6 +582,7 @@ class GpuPaintPass:
         self._batch = None
         self._framebuffer = None
         self._texture = None
+        self._empty_face_maps = None
         self._resources.clear()
         self._noise_cache.clear()
         self._noise_cache_bytes = 0
@@ -727,7 +742,8 @@ class GpuPaintPass:
         return self._texture
 
     def render(self, values, plane=None, angles=None, jitter=None, colour=None,
-               tone=None, style=None, scale=1.0, fade=None, medium=None):
+               tone=None, style=None, scale=1.0, fade=None, medium=None,
+               resident_maps=None):
         """Paint fill maps with compute and return a resident texture.
 
         ``medium`` selects marker, watercolour, or ink; contrast mode always
@@ -776,6 +792,8 @@ class GpuPaintPass:
         if not np.isfinite(float(scale)) or scale <= 0:
             raise ValueError("scale must be a positive finite number")
         is_ink = medium == "ink" or colour_mode(style) == "contrast"
+        if resident_maps is not None and (medium != "marker" or is_ink):
+            raise ValueError("resident face maps currently support marker fills only")
         if medium == "watercolour" and not is_ink:
             dx = int(round(style.offset * scale * 0.8))
             dy = int(round(style.offset * scale * 0.6))
@@ -853,22 +871,36 @@ class GpuPaintPass:
         self._resources.clear()
         buffers = []
         upload_bytes = 0
+        resident_map_names = {"values", "planes", "colours", "tones"}
         for name, arr in zip(names, arrays):
             if name == "roughness":
                 buf = rough
             elif name == "streaks":
                 buf = streak
+            elif resident_maps is not None and name in resident_map_names:
+                # The shader's unused legacy bindings still need valid small
+                # buffers, but the per-pixel CPU maps are not uploaded.
+                buf = _buffer(gpu, np.zeros(1, dtype=np.float32))
             else:
                 buf = _buffer(gpu, arr)
             self._resources.append(buf)
             buffers.append(buf)
-            if name not in ("output_values", "roughness", "streaks"):
+            if (name not in ("output_values", "roughness", "streaks")
+                    and not (resident_maps is not None and name in resident_map_names)):
                 upload_bytes += np.asarray(arr).nbytes
         upload_bytes += fallback_bytes + self._noise_stats["upload_bytes"]
 
         shader = self._compute
         for name, buf in zip(names, buffers):
             shader.storage_block(name, buf)
+        if self._empty_face_maps is None:
+            self._empty_face_maps = gpu.types.GPUTexture((1, 1), format="RGBA32F")
+        if resident_maps is not None:
+            if (int(resident_maps.width), int(resident_maps.height)) != (width, height):
+                raise ValueError("resident face map dimensions do not match paint maps")
+            shader.uniform_sampler("resident_face_maps", resident_maps)
+        else:
+            shader.uniform_sampler("resident_face_maps", self._empty_face_maps)
         shader.uniform_int("width", width)
         shader.uniform_int("height", height)
         shader.uniform_int("dx", dx)
@@ -879,6 +911,7 @@ class GpuPaintPass:
         shader.uniform_int("has_fade", 1 if fade_arr is not None else 0)
         shader.uniform_int("ink_mode", 1 if is_ink else 0)
         shader.uniform_int("ink_texture", 1 if is_ink and style.ink_texture else 0)
+        shader.uniform_int("resident_maps", 1 if resident_maps is not None else 0)
         shader.uniform_int("blur_radius_value", max(1, int(round(3.0 * scale))))
         shader.uniform_int("ink_radius", max(1, int(round(6.0 * scale))))
         shader.uniform_float("spacing_hi", float(spacing_hi[0]))
@@ -921,6 +954,11 @@ class GpuPaintPass:
             "passes": {("ink_fill" if is_ink else "marker_fill"): "gpu_compute",
                        "factor_texture": "gpu_raster"},
             "upload_bytes": int(upload_bytes),
+            "map_upload_bytes": int(sum(np.asarray(arr).nbytes for name, arr in zip(names, arrays)
+                                         if name in resident_map_names)
+                                     if resident_maps is None else 0),
+            "resident_map_binding_bytes": int(16 if resident_maps is not None else 0),
+            "resident_map_readback_bytes": 0,
             "noise_cache_hits": int(self._noise_stats["hits"]),
             "noise_cache_misses": int(self._noise_stats["misses"]),
             "noise_cache_bytes": int(self._noise_cache_bytes),

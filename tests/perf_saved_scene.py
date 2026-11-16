@@ -20,7 +20,11 @@ from croquis_blender.rendering.gpu.strokes import GpuStrokePass
 
 out = Path(os.environ['CROQUIS_TEST_OUT'])
 out.mkdir(parents=True, exist_ok=True)
-report = {'status': 'failed', 'scope': 'saved_project_diagnostic_not_acceptance', 'frames': []}
+SAMPLE_COUNT = max(1, int(os.getenv('CROQUIS_PERF_SAVED_SCENE_SAMPLES', '30')))
+TARGET_P95_MS = 1000.0
+report = {'status': 'failed', 'scope': 'saved_project_camera_edit_to_gpu_readback',
+          'requested_samples': SAMPLE_COUNT, 'target_p95_ms': TARGET_P95_MS,
+          'frames': []}
 renderer = None
 layers = None
 try:
@@ -31,7 +35,9 @@ try:
     settings['paper'] = 'white'
     renderer = GpuRenderer()
     cache = sv.GeometryCache()
-    for frame in range(3):
+    camera_states = set()
+    style_states = set()
+    for frame in range(SAMPLE_COUNT + 1):
         profiler = None
         if frame == 1 and os.getenv('CROQUIS_PROFILE'):
             import cProfile
@@ -42,9 +48,11 @@ try:
         camera = sv.camera_from_object(scene.camera, depsgraph, scene)
         # Move only the detached render camera; never write the saved scene.
         if os.getenv('CROQUIS_STYLE_EDITS'):
-            settings['strength'] = (100, 85, 115)[frame]
+            settings['strength'] = max(0, 100 - frame)
+            style_states.add(settings['strength'])
         else:
             camera._v.m[0, 3] += .025 * frame
+            camera_states.add(tuple(float(value) for value in camera._v.m.reshape(-1)))
         source = sv.BlenderView(bpy.context, depsgraph, camera, cache=cache)
         captured = time.perf_counter()
         layers, passes, metrics = renderer.render(source, RenderRequest(1280), settings)
@@ -67,8 +75,22 @@ try:
             'passes': passes, 'metrics': metrics})
         print('CROQUIS_SAVED_FRAME=' + json.dumps(report['frames'][-1]), flush=True)
         layers = None
+    warm_ms = [frame['full_frame_ms'] for frame in report['frames'][1:]]
+    edited_states = style_states if os.getenv('CROQUIS_STYLE_EDITS') else camera_states
+    if len(edited_states) != SAMPLE_COUNT + 1:
+        raise AssertionError(f'edit states are not unique: {len(edited_states)}')
+    if len(warm_ms) != SAMPLE_COUNT:
+        raise AssertionError(f'expected {SAMPLE_COUNT} warm frames, got {len(warm_ms)}')
     report.update(status='passed', camera=scene.camera.name, blender=bpy.app.version_string,
-                  objects=len(scene.objects), resolution=[pixels.shape[1], pixels.shape[0]])
+                  objects=len(scene.objects), resolution=[pixels.shape[1], pixels.shape[0]],
+                  summary={'cold_frame_excluded': True,
+                           'warm_sample_count': len(warm_ms),
+                           'unique_camera_states': len(camera_states) if camera_states else None,
+                           'unique_style_states': len(style_states) if style_states else None,
+                           'p50_ms': float(np.percentile(warm_ms, 50)),
+                           'p95_ms': float(np.percentile(warm_ms, 95)),
+                           'p99_ms': float(np.percentile(warm_ms, 99)),
+                           'within_1s_p95': bool(np.percentile(warm_ms, 95) <= TARGET_P95_MS)})
 except Exception as exc:
     report['error'] = repr(exc)
     report['traceback'] = traceback.format_exc()

@@ -6,6 +6,7 @@ through BlenderView, renders through GpuRenderer, and synchronously reads back
 the completed 1920x1080 GPU texture.
 """
 import gc
+import hashlib
 import json
 import math
 import os
@@ -49,6 +50,56 @@ layers = None
 def save_report():
     (OUT / "performance-edit-matrix.json").write_text(
         json.dumps(report, indent=2), encoding="utf-8")
+
+
+def edit_state_signature(state):
+    # Exclude the ordinal so uniqueness proves different edit values, not just
+    # differently numbered repetitions of the same value.
+    signature_state = {"case": state["case"], "values": state["values"]}
+    encoded = json.dumps(signature_state, sort_keys=True, separators=(",", ":"),
+                         allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def apply_edit_state(case_name, state_index, *, objects, transform_origin, deform,
+                     base_color, sun_obj, settings, sharp_edge):
+    """Apply and describe one monotonic state; indices span warmups and samples."""
+    if case_name == "instance_transform":
+        offset_x = 0.001 * (state_index + 1)
+        location = (float(transform_origin.x + offset_x),
+                    float(transform_origin.y), float(transform_origin.z))
+        objects[0].location = location
+        values = {"location": list(location), "offset_x": offset_x}
+    elif case_name == "geometry_modifier":
+        height = 0.012 + 0.0005 * (state_index + 1)
+        deform.height = height
+        values = {"wave_height": height}
+    elif case_name == "sharp_edge":
+        # Five bits give this optional diagnostic case 32 distinct states.
+        pattern = [(state_index >> bit) & 1 for bit in range(5)]
+        for edge_index, value in enumerate(pattern):
+            sharp_edge.data[edge_index].value = bool(value)
+        values = {"edge_indices": list(range(5)), "sharp_edge_bits": pattern}
+    elif case_name == "material":
+        step = state_index + 1
+        colour = (0.16 + 0.008 * step, 0.28 + 0.004 * step,
+                  0.72 - 0.006 * step, 1.0)
+        base_color.default_value = colour
+        values = {"base_color": list(colour)}
+    elif case_name == "sun":
+        z_degrees = -24.0 + 0.25 * (state_index + 1)
+        rotation = (math.radians(31), math.radians(18), math.radians(z_degrees))
+        sun_obj.rotation_euler = rotation
+        values = {"rotation_euler_degrees": [31.0, 18.0, z_degrees]}
+    elif case_name == "style":
+        # The style normalizer converts strength to int, so use distinct
+        # integer values to ensure every sample changes the rendered state.
+        strength = 92 + state_index + 1
+        settings["strength"] = strength
+        values = {"strength": strength}
+    else:
+        raise ValueError(f"Unknown edit case: {case_name}")
+    return {"case": case_name, "state_index": state_index, "values": values}
 
 
 def make_scene():
@@ -132,8 +183,9 @@ def render_frame(scene, camera_obj, settings, *, mutation=None, keep_pixels=Fals
     core_revalidations_before = cache.core_revalidations
     if os.getenv("CROQUIS_TRACE_CACHE_UPDATES"):
         cache._diagnostic_update_events = []
+    edit_state = None
     if mutation is not None:
-        mutation()
+        edit_state = mutation()
     bpy.context.view_layer.update()
     updated = time.perf_counter()
     depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -165,7 +217,8 @@ def render_frame(scene, camera_obj, settings, *, mutation=None, keep_pixels=Fals
     completed = time.perf_counter()
     depth_stats = timings.get("depth", {})
     stroke_stats = timings.get("stroke_rasterization", {})
-    depth_cache_observed = not timings.get("view_cache_hit", False)
+    view_cache_hit = bool(timings.get("view_cache_hit", False))
+    depth_cache_observed = not view_cache_hit
     if pixels.shape != (HEIGHT, WIDTH, 4) or not np.isfinite(pixels).all():
         raise AssertionError(f"GPU readback invalid: shape={pixels.shape}")
     result = {
@@ -188,12 +241,32 @@ def render_frame(scene, camera_obj, settings, *, mutation=None, keep_pixels=Fals
         "depth_result_cache_misses": int(bool(depth_cache_observed
                                                 and depth_stats.get("result_cache_hit") is False)),
         "depth_readback_bytes": int(depth_stats.get("readback_bytes", 0)),
+        "view_cache_hit": view_cache_hit,
+        "local_geometry_active": bool(depth_stats.get("local_geometry", False)),
+        "local_mesh_cache_hits": (0 if view_cache_hit else
+                                   int(depth_stats.get("local_mesh_cache_hits", 0))),
+        "local_mesh_cache_misses": (0 if view_cache_hit else
+                                    int(depth_stats.get("local_mesh_cache_misses", 0))),
+        "local_mesh_upload_bytes": (0 if view_cache_hit else
+                                     int(depth_stats.get("local_mesh_upload_bytes", 0))),
+        "local_instance_buffer_hits": (0 if view_cache_hit else
+                                        int(depth_stats.get("local_instance_buffer_hits", 0))),
+        "local_instance_buffer_misses": (0 if view_cache_hit else
+                                         int(depth_stats.get("local_instance_buffer_misses", 0))),
+        "local_workspace_init_bytes": (0 if view_cache_hit else
+                                        int(depth_stats.get("local_workspace_init_bytes", 0))),
+        "depth_upload_bytes": int(depth_stats.get("upload_bytes", 0)),
+        "output_cache_hits": int(stroke_stats.get("coverage_cache_hits", 0)),
+        "output_cache_misses": int(stroke_stats.get("coverage_cache_misses", 0)),
         "coverage_cache_hits": int(stroke_stats.get("coverage_cache_hits", 0)),
         "coverage_cache_misses": int(stroke_stats.get("coverage_cache_misses", 0)),
         "coverage_cache_gpu_bytes": int(stroke_stats.get("coverage_cache_gpu_bytes", 0)),
         "coverage_cache_cpu_bytes": int(stroke_stats.get("coverage_cache_cpu_bytes", 0)),
         "pixels": pixels if keep_pixels else None,
     }
+    if edit_state is not None:
+        result["edit_state"] = edit_state
+        result["state_signature"] = edit_state_signature(edit_state)
     if os.getenv("CROQUIS_TRACE_CACHE_UPDATES"):
         result["cache_update_events"] = list(cache._diagnostic_update_events)
     if include_updates:
@@ -330,19 +403,14 @@ try:
     save_report()
 
     transform_origin = objects[0].location.copy()
+    sharp_edge = objects[0].data.attributes.get("sharp_edge")
     cases = [
-        ("instance_transform", lambda i: setattr(
-            objects[0], "location",
-            (transform_origin.x + (0.025 if i % 2 else -0.025),
-             transform_origin.y, transform_origin.z))),
-        ("geometry_modifier", lambda i: setattr(deform, "height", 0.012 + (i % 2) * 0.018)),
-        ("sharp_edge", lambda i: setattr(
-            objects[0].data.attributes.get("sharp_edge").data[0], "value", bool(i % 2))),
-        ("material", lambda i: setattr(base_color, "default_value",
-                                         ((0.16, 0.35, 0.72, 1.0) if i % 2 else (0.72, 0.28, 0.12, 1.0)))),
-        ("sun", lambda i: setattr(sun_obj, "rotation_euler",
-                                   (math.radians(31), math.radians(18), math.radians(-24 + (i % 2) * 12)))),
-        ("style", lambda i: settings.__setitem__("strength", 85 if i % 2 else 115)),
+        (name, lambda i, case=name: apply_edit_state(
+            case, i, objects=objects, transform_origin=transform_origin,
+            deform=deform, base_color=base_color, sun_obj=sun_obj,
+            settings=settings, sharp_edge=sharp_edge))
+        for name in ("instance_transform", "geometry_modifier", "sharp_edge",
+                     "material", "sun", "style")
     ]
     selected_cases = {
         name.strip() for name in os.getenv("CROQUIS_PERF_CASES", "").split(",")
@@ -362,8 +430,8 @@ try:
     for case_name, edit_factory in cases:
         warmup_frames = []
         warmup_equivalence = []
-        # Prime both alternating states, in order, before collecting the
-        # requested samples. These frames are reported but never enter p95.
+        # Prime two distinct states before collecting samples. These frames
+        # are reported but never enter p95 or reuse a later sample state.
         for state_index in range(2):
             warmup = render_frame(
                 scene, camera_obj, settings,
@@ -371,6 +439,7 @@ try:
                 keep_pixels=True)
             warmup_pixels = warmup.pop("pixels")
             warmup["state_index"] = state_index
+            warmup["state_phase"] = "warmup"
             warmup_frames.append(warmup)
             warmup_equivalence.append(verify_fresh_renderer(
                 scene, camera_obj, settings, warmup_pixels,
@@ -380,7 +449,8 @@ try:
         equivalence = []
         for sample_index in range(SAMPLE_COUNT):
             compare = sample_index in (0, SAMPLE_COUNT - 1)
-            deferred_edit = lambda i=sample_index, change=edit_factory: change(i)
+            state_index = sample_index + len(warmup_frames)
+            deferred_edit = lambda i=state_index, change=edit_factory: change(i)
             profiler = None
             if sample_index == 1 and os.getenv('CROQUIS_PROFILE'):
                 import cProfile
@@ -395,6 +465,8 @@ try:
                     pstats.Stats(profiler, stream=profile_out).sort_stats('cumulative').print_stats(60)
             pixels = frame.pop("pixels")
             frame["sample_index"] = sample_index
+            frame["state_index"] = state_index
+            frame["state_phase"] = "sample"
             warm_frames.append(frame)
             if compare:
                 equivalence.append(verify_fresh_renderer(
@@ -402,6 +474,9 @@ try:
                     f"{case_name} sample {sample_index}"))
             pixels = None
             report['progress'] = {'case': case_name, 'completed_samples': sample_index + 1,
+                                  'unique_states_seen': len({item["state_signature"]
+                                                              for item in warmup_frames + warm_frames}),
+                                  'state_signature': frame["state_signature"],
                                   'last_frame_ms': frame['edit_to_readback_ms']}
             save_report()
             print("CROQUIS_EDIT_SAMPLE=" + json.dumps({
@@ -409,44 +484,100 @@ try:
                 "edit_to_readback_ms": frame["edit_to_readback_ms"]}), flush=True)
         summary = summarize(warm_frames)
         p95 = summary["edit_to_readback_ms"]["p95_ms"]
+        all_state_frames = warmup_frames + warm_frames
+        state_signatures = [frame.get("state_signature") for frame in all_state_frames]
+        unique_state_count = len(set(state_signatures))
+        duplicate_state_signatures = sorted({signature for signature in state_signatures
+                                             if state_signatures.count(signature) > 1})
+        all_states_unique = (None not in state_signatures
+                             and unique_state_count == len(all_state_frames))
         line_stroke_reuse = (case_name != "material" or all(
             frame["line_stroke_cache_hits"] > 0
             and frame["line_stroke_cache_misses"] == 0
             for frame in warm_frames))
-        simplification_reuse = all(
+        state_changes_depth = case_name in ("instance_transform", "geometry_modifier", "sharp_edge")
+        state_changes_output = case_name in ("instance_transform", "geometry_modifier", "sharp_edge")
+        depth_result_reuse_required = not state_changes_depth
+        simplification_reuse_required = not state_changes_output
+        output_cache_reuse_required = not state_changes_output
+        simplification_reuse_observed = all(
             frame["simplification_cache_hits"] > 0
             and frame["simplification_cache_misses"] == 0
             for frame in warm_frames)
-        depth_result_reuse = (case_name not in ("instance_transform", "geometry_modifier")
-                              or any(frame["depth_result_cache_hits"] > 0
-                                     for frame in warm_frames))
-        coverage_cache_reuse = (case_name not in ("instance_transform", "geometry_modifier")
-                                or all(frame["coverage_cache_hits"] > 0
-                                       and frame["coverage_cache_misses"] == 0
-                                       for frame in warm_frames))
+        depth_result_reuse_observed = any(
+            frame["depth_result_cache_hits"] > 0 or frame["view_cache_hit"]
+            for frame in warm_frames)
+        output_cache_reuse_observed = all(
+            frame["output_cache_hits"] > 0
+            and frame["output_cache_misses"] == 0
+            for frame in warm_frames)
+        simplification_reuse = (not simplification_reuse_required
+                                or simplification_reuse_observed)
+        depth_result_reuse = (not depth_result_reuse_required
+                              or depth_result_reuse_observed)
+        output_cache_reuse = (not output_cache_reuse_required
+                              or output_cache_reuse_observed)
         material_geometry_reuse = (case_name != "material" or all(
             frame["core_revalidations"] == 0 for frame in warm_frames))
-        complete = len(warm_frames) == SAMPLE_COUNT and SAMPLE_COUNT >= 30 and not os.getenv('CROQUIS_PROFILE')
+        cold_frame_depth_upload_bytes = int(
+            report["cold"].get("renderer_timings", {}).get("depth", {}).get("upload_bytes", 0))
+        if case_name == "instance_transform":
+            local_path_gate_required = True
+            local_geometry_active = all(frame["local_geometry_active"] for frame in warm_frames)
+            local_mesh_upload_gate = all(frame["local_mesh_upload_bytes"] == 0
+                                         for frame in warm_frames)
+            local_geometry_gate_passed = local_geometry_active and local_mesh_upload_gate
+        elif case_name == "geometry_modifier":
+            local_path_gate_required = True
+            local_geometry_active = all(frame["local_geometry_active"] for frame in warm_frames)
+            local_mesh_upload_gate = all(
+                frame["local_mesh_upload_bytes"] < cold_frame_depth_upload_bytes
+                for frame in warm_frames)
+            local_geometry_gate_passed = local_geometry_active and local_mesh_upload_gate
+        else:
+            local_path_gate_required = False
+            local_geometry_active = all(frame["local_geometry_active"] for frame in warm_frames)
+            local_mesh_upload_gate = None
+            local_geometry_gate_passed = True
+        complete = (len(warm_frames) == SAMPLE_COUNT and SAMPLE_COUNT >= 30
+                    and all_states_unique and not os.getenv('CROQUIS_PROFILE'))
         warmup_equivalent = all(item["status"] == "passed" for item in warmup_equivalence)
         equivalent = (all(item["status"] == "passed" for item in equivalence)
                       and warmup_equivalent)
         status = ("passed" if complete and equivalent and line_stroke_reuse and depth_result_reuse
-                  and simplification_reuse and coverage_cache_reuse and material_geometry_reuse
+                  and simplification_reuse and output_cache_reuse and material_geometry_reuse
+                  and local_geometry_gate_passed
                   and p95 <= TARGET_P95_MS else "failed")
         report["edits"][case_name] = {
             "status": status,
             "coverage": {"requested_samples": SAMPLE_COUNT,
                          "completed_samples": len(warm_frames),
+                         "expected_unique_states": len(all_state_frames),
+                         "unique_state_count": unique_state_count,
+                         "all_states_unique": all_states_unique,
+                         "duplicate_state_signatures": duplicate_state_signatures,
                          "warmup_frames": len(warmup_frames),
                          "cold_sample_separate": True,
                          "warmups_excluded_from_p95": True,
                          "equivalence_checks": len(equivalence),
                          "equivalence_passed": equivalent,
                          "material_line_stroke_reuse_after_cold_capture": line_stroke_reuse,
-                         "repeated_simplification_state_reuse": simplification_reuse,
                          "material_edit_avoids_geometry_revalidation": material_geometry_reuse,
-                         "repeated_depth_state_reuse": depth_result_reuse,
-                         "repeated_coverage_state_reuse": coverage_cache_reuse},
+                         "state_changes_depth": state_changes_depth,
+                         "state_changes_output": state_changes_output,
+                         "repeated_depth_state_reuse": (depth_result_reuse_observed
+                                                         if depth_result_reuse_required else None),
+                         "depth_cache_hit_required": depth_result_reuse_required,
+                         "repeated_simplification_state_reuse": (simplification_reuse_observed
+                                                                  if simplification_reuse_required else None),
+                         "simplification_cache_hit_required": simplification_reuse_required,
+                         "repeated_output_state_reuse": (output_cache_reuse_observed
+                                                          if output_cache_reuse_required else None),
+                         "output_cache_hit_required": output_cache_reuse_required,
+                         "local_geometry_gate_required": local_path_gate_required,
+                         "local_geometry_active": local_geometry_active,
+                         "local_mesh_upload_gate_passed": local_mesh_upload_gate,
+                         "local_geometry_gate_passed": local_geometry_gate_passed},
             "target_p95_ms": TARGET_P95_MS,
             "summary": summary,
             "warmup": {
@@ -464,7 +595,18 @@ try:
                     "simplification_cache_misses": sum(f["simplification_cache_misses"] for f in warmup_frames),
                     "depth_result_cache_hits": sum(f["depth_result_cache_hits"] for f in warmup_frames),
                     "depth_result_cache_misses": sum(f["depth_result_cache_misses"] for f in warmup_frames),
+                    "view_cache_hits": sum(int(f["view_cache_hit"]) for f in warmup_frames),
+                    "output_cache_hits": sum(f["output_cache_hits"] for f in warmup_frames),
+                    "output_cache_misses": sum(f["output_cache_misses"] for f in warmup_frames),
                     "depth_readback_bytes": sum(f["depth_readback_bytes"] for f in warmup_frames),
+                    "local_geometry_active_frames": sum(int(f["local_geometry_active"])
+                                                         for f in warmup_frames),
+                    "local_mesh_cache_hits": sum(f["local_mesh_cache_hits"] for f in warmup_frames),
+                    "local_mesh_cache_misses": sum(f["local_mesh_cache_misses"] for f in warmup_frames),
+                    "local_mesh_upload_bytes": sum(f["local_mesh_upload_bytes"]
+                                                    for f in warmup_frames),
+                    "local_workspace_init_bytes": sum(f["local_workspace_init_bytes"]
+                                                       for f in warmup_frames),
                     "coverage_cache_hits": sum(f["coverage_cache_hits"] for f in warmup_frames),
                     "coverage_cache_misses": sum(f["coverage_cache_misses"] for f in warmup_frames),
                     "coverage_cache_gpu_bytes": max((f["coverage_cache_gpu_bytes"] for f in warmup_frames), default=0),
@@ -483,13 +625,41 @@ try:
             "depth_result_cache": {
                 "hits": sum(f["depth_result_cache_hits"] for f in warm_frames),
                 "misses": sum(f["depth_result_cache_misses"] for f in warm_frames),
+                "view_cache_hits": sum(int(f["view_cache_hit"]) for f in warm_frames),
                 "readback_bytes": sum(f["depth_readback_bytes"] for f in warm_frames),
-                "reused_after_cold_capture": depth_result_reuse,
+                "hit_required": depth_result_reuse_required,
+                "reused_after_cold_capture": depth_result_reuse_observed,
+            },
+            "output_cache": {
+                "hits": sum(f["output_cache_hits"] for f in warm_frames),
+                "misses": sum(f["output_cache_misses"] for f in warm_frames),
+                "hit_required": output_cache_reuse_required,
+                "reused_after_warmup": output_cache_reuse_observed,
+            },
+            "simplification_cache": {
+                "hits": sum(f["simplification_cache_hits"] for f in warm_frames),
+                "misses": sum(f["simplification_cache_misses"] for f in warm_frames),
+                "hit_required": simplification_reuse_required,
+                "reused_after_warmup": simplification_reuse_observed,
+            },
+            "local_geometry": {
+                "active_frames": sum(int(f["local_geometry_active"]) for f in warm_frames),
+                "frame_count": len(warm_frames),
+                "mesh_cache_hits": sum(f["local_mesh_cache_hits"] for f in warm_frames),
+                "mesh_cache_misses": sum(f["local_mesh_cache_misses"] for f in warm_frames),
+                "mesh_upload_bytes": sum(f["local_mesh_upload_bytes"] for f in warm_frames),
+                "instance_buffer_hits": sum(f["local_instance_buffer_hits"] for f in warm_frames),
+                "instance_buffer_misses": sum(f["local_instance_buffer_misses"] for f in warm_frames),
+                "workspace_init_bytes": sum(f["local_workspace_init_bytes"] for f in warm_frames),
+                "cold_frame_depth_upload_bytes": cold_frame_depth_upload_bytes,
+                "path_gate_required": local_path_gate_required,
+                "mesh_upload_gate_passed": local_mesh_upload_gate,
+                "gate_passed": local_geometry_gate_passed,
             },
             "coverage_cache": {
                 "hits": sum(f["coverage_cache_hits"] for f in warm_frames),
                 "misses": sum(f["coverage_cache_misses"] for f in warm_frames),
-                "reused_after_warmup": coverage_cache_reuse,
+                "reused_after_warmup": output_cache_reuse_observed,
                 "max_gpu_bytes": max((f["coverage_cache_gpu_bytes"] for f in warm_frames), default=0),
                 "max_cpu_bytes": max((f["coverage_cache_cpu_bytes"] for f in warm_frames), default=0),
             },

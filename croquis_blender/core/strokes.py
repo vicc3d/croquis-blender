@@ -61,6 +61,28 @@ def _seed(seg, salt: int) -> int:
     return h
 
 
+def _seeds(segs: np.ndarray, salt: int) -> np.ndarray:
+    """Vectorized ``_seed`` for (N, 4) segments, as uint32-compatible ints."""
+    segs = np.asarray(segs, dtype=np.float64).reshape(-1, 4)
+    rounded = np.rint(segs)
+    # Preserve Python's arbitrary precision conversion for exceptional or
+    # out-of-int64 coordinates. Normal drawing coordinates use the vector path.
+    if (not np.isfinite(rounded).all()
+            or np.any(rounded < -9223372036854775808.0)
+            or np.any(rounded >= 9223372036854775808.0)):
+        return np.fromiter((_seed(seg, salt) for seg in segs),
+                           dtype=np.uint64, count=len(segs))
+    mask = np.uint64(0xFFFFFFFF)
+    prime = np.uint64(16777619)
+    values = np.bitwise_and(rounded.astype(np.int64), np.int64(0xFFFFFFFF)) \
+        .astype(np.uint64)
+    h = np.full(len(segs), 2166136261, dtype=np.uint64)
+    for column in range(4):
+        h = ((h ^ values[:, column]) * prime) & mask
+    h = ((h ^ np.uint64(int(salt) & 0xFFFFFFFF)) * prime) & mask
+    return h
+
+
 #: Two lines meeting turn by at least this much to make a corner; less is
 #: a curve drawn in short pieces (a pipe, an arc), which a hand draws on.
 CORNER_ANGLE = 35.0
@@ -334,13 +356,17 @@ def strokes_for(segs: np.ndarray, kinds, style: LineStyle,
     s = height_px / REFERENCE_HEIGHT
     corners, goes_on, _pairs = end_joins(segs, tol=max(1.5, 2.0 * s))
     h = max(0.0, min(1.0, style.hand))
+    seeds = _seeds(segs, 1)
+    second_seeds = (_seeds(segs, 2) if style.double_stroke and h >= 0.35
+                    and (weight is None or np.any(np.asarray(weight) > 0.85))
+                    else None)
     out: list = []
     for i, seg in enumerate(segs):
         a, b = seg[:2], seg[2:]
         length = float(math.hypot(*(b - a)))
         if length < 0.5 * s:
             continue
-        rng = random.Random(_seed(seg, 1))
+        rng = random.Random(int(seeds[i]))
         heavy = kinds is not None and bool(kinds[i])
         wt = 1.0 if weight is None else float(weight[i])
         width = style.width * s * (style.profile_scale if heavy else 1.0) * wt
@@ -368,7 +394,7 @@ def strokes_for(segs: np.ndarray, kinds, style: LineStyle,
         # (Not in a crowd: a second pass there is more of the mass.)
         if style.double_stroke and h >= 0.35 and wt > 0.85 \
                 and rng.random() < 0.25 + 0.6 * h:
-            rng2 = random.Random(_seed(seg, 2))
+            rng2 = random.Random(int(second_seeds[i]))
             shift = rng2.uniform(-1.0, 1.0) * h * 1.6 * s
             d = (b - a) / length
             nrm = np.array([-d[1], d[0]])

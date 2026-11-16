@@ -1,6 +1,6 @@
 # Croquis for Blender
 
-**Development 0.7.6 — Blender 5.3.0:** an experimental **Croquis GPU** render
+**Development 0.7.9 — Blender 5.3.0:** an experimental **Croquis GPU** render
 engine is now available for Rendered viewport and F12. Existing CPU drawing
 and vector exports are retained. See [GPU usage, tests and current limits](docs/development/gpu-renderer.md).
 

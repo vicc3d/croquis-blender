@@ -47,9 +47,57 @@ referência CPU e a rasterização continua na GPU. O diagnóstico identifica o
 caminho e o motivo; não substitui um render GPU por uma imagem CPU silenciosa.
 `gpu.init()` é chamado apenas em background: contextos com janela são do Blender.
 
-Ainda há leituras integrais de mapas para os algoritmos compartilhados CPU.
-Recursos não são todos indexados/localizados por instância. A implementação
-é híbrida; a lista de passes e bytes transferidos acompanha cada medição.
+Depth e sombra podem desenhar malhas `MESH` avaliadas a partir de posições e
+índices locais residentes, aplicando a matriz de cada objeto por instância. A
+chave do asset local inclui a geometria avaliada e os recortes, sem incluir a
+matriz; uma transformação não reenvia os vértices. Os coeficientes de
+profundidade têm um buffer de trabalho próprio por instância. O relatório
+separa `local_mesh_upload_bytes`, `local_workspace_init_bytes` e
+`instance_uniform_bytes`.
+
+`SceneSnapshot` preserva triângulos e arestas world-space para os consumidores
+CPU, e também expõe assets locais deduplicados e uma tabela ordenada de
+instâncias com matrizes e offsets. Os arrays capturados são compartilhados sem
+segunda cópia grande e ficam imutáveis depois da captura. A fixture de 24
+objetos linked comprova uma malha local compartilhada, offsets equivalentes e
+transformação sem recaptura; o smoke de GPU também cobre uma face removida por
+cutout, escala negativa e não uniforme.
+
+O caminho local só é escolhido quando a captura inteira contém instâncias de
+malha direta suportadas e os recursos cabem no orçamento GPU de 512 MiB por
+projetor. Curvas, instâncias de coleção/Geometry Nodes, assets ausentes e
+conjuntos acima do orçamento usam o caminho world-space existente. As técnicas
+CPU compartilhadas ainda consomem triângulos world-space; portanto, a captura e
+a preparação CPU continuam podendo dominar. Também permanecem leituras
+integrais de mapas e segmentos. A implementação é híbrida; a lista de passes e
+bytes transferidos acompanha cada medição.
+
+Para marcador sem sombras ou hachuras, e sem resolução de ID pela referência,
+`GpuFaceMapPass` converte a textura de profundidade/ID e tabelas por face em
+mapas GPU de valor, plano, cor e tone. `GpuPaintPass` lê essa textura sem enviar
+os mapas por pixel de resolução completa de volta à GPU. Tabelas por face ainda
+são preparadas na CPU, e `drawing.shade_maps()` ainda materializa mapas para
+consumidores legados; esse recorte não demonstra zero readback global nem
+acelera estilos com sombras, hachuras ou superfícies ambíguas.
+`gpu_face_maps_smoke` compara os quatro canais e o fill, além de verificar os
+fallbacks de sombras e do modo contraste. Os quatro buffers de tabela são
+reutilizados por capacidade e a textura por resolução; `close()` libera os
+recursos. O smoke compara a atualização dos buffers e a liberação, e a suíte
+GPU completa passa em Vulkan e OpenGL.
+
+`gpu_material_ties_smoke` compara IDs GPU com a referência em cinco fixtures
+de superfícies coincidentes, quase coincidentes, origem distante, escala
+pequena e planos separados. Isso exercita o classificador atual; os materiais
+ambíguos ainda acionam `cpu_reference_material_ids`, portanto P3 não está
+portado para GPU.
+
+Na viewport, há no máximo um render completo em andamento. Mudanças novas não
+cancelam o job a cada evento; quadros completos com até 300 ms de idade podem
+ser mostrados enquanto o estado mais recente é agendado, e resultados mais
+antigos são descartados. Nos smokes finais em uma cena pequena, Vulkan publicou
+10 quadros em 74 atualizações de câmera e OpenGL publicou 9 em 66 atualizações;
+todos mantiveram qualidade e resolução completas. Isso comprova o
+escalonamento, mas não o orçamento de 100 ms em cenas grandes.
 
 Superfícies quase coincidentes com materiais diferentes usam a identificação
 de superfície da referência CPU, uma vez por geometria/câmera. Isso conserva
@@ -125,7 +173,8 @@ em `--suite project` e reprova se ele for alterado durante o teste.
 - CPU: contratos sem `bpy`, traduções, exportações e imagem exata contra o
   commit `e4169f5` para três referências congeladas.
 - GPU: dispatch encadeado, perspectiva/ortográfica, clipping, IDs, q,
-  visibilidade, polígonos even-odd, alpha, marcador, contraste e aquarela.
+  visibilidade, mapas residentes de face no caso marcador elegível, polígonos
+  even-odd, alpha, marcador, contraste e aquarela.
 - Sombras: mapa nativo e enviado, luz clássica/Sun, duas projeções, piso real
   e chão virtual com máscara não vazia; IoU mínimo 0,98.
 - F12: seis presets × opaco/transparente, EXR32 gravado e relido; SSIM ≥0,99,
@@ -145,10 +194,16 @@ em `--suite project` e reprova se ele for alterado durante o teste.
   usa Colour marker; não representa instâncias de coleção/Geometry Nodes nem
   toda a combinação de seis estilos e edições. Qualquer p95 acima de 1 s
   reprova o teste e fica registrado, inclusive o custo do modificador.
+  Na matriz final de edição, transformação p95 foi 3.144 ms e modificador
+  p95 foi 3.476 ms; ambos preservaram a imagem e passaram os gates de upload
+  local, mas falharam o orçamento de 1 s.
 
 Os resultados desta máquina estão em
 [validação de 15/11/2026](gpu-validation-2026-11-15.md). Aprovação das suítes
 executáveis não conclui automaticamente todos os requisitos do plano.
+O [benchmark da cena aberta em 16/11/2026](gpu-current-scene-2026-11-16.md)
+registra os tempos finais de câmera em CPU/Vulkan/OpenGL e as medições de
+publicação anteriores para `teste.blend`.
 
 ## Pendências antes de promover o motor
 
@@ -156,9 +211,11 @@ Ampliar a matriz de hardware (Vulkan/OpenGL foram executados na RTX 3060,
 Metal não); balanço de branco; ampliar fixtures de F12 com
 materiais/texturas, transparência, recortes e controles combinados; cobrir
 instâncias/modificadores/undo/redo/file-load no motor completo; reduzir as
-leituras de mapas e etapas CPU longas. No projeto arquitetônico real, as
-edições de intensidade já foram medidas abaixo de 1 s, mas mudanças de câmera
-com muitos traços continuam acima dessa meta. O motor permanece experimental.
+leituras de mapas e etapas CPU longas. O gate isolado de quadro completo da
+cena arquitetônica aberta passou p95 ≤1 s em CPU, Vulkan e OpenGL; o resultado
+CPU ficou em 998,3 ms e ainda tem p99 acima de 1 s. Os benchmarks separados da
+matriz de transformação/modificador e da publicação real da viewport continuam
+acima dos alvos interativos. O motor permanece experimental.
 O workflow está criado, mas uma execução remota de CI não foi disparada.
 O runner GPU precisa executar numa sessão de desktop interativa, não como
 um serviço sem desktop. Um diagnóstico de projeto salvo pode ser executado

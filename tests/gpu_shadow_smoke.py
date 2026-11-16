@@ -21,6 +21,7 @@ from croquis_blender.rendering.gpu.depth import GpuDepthPass
 out = Path(os.environ['CROQUIS_TEST_OUT'])
 out.mkdir(parents=True, exist_ok=True)
 report = {'status': 'failed', 'suite': 'gpu_shadow', 'cases': {}, 'cpu_fallback': False}
+model_shadow_samples_nonempty = False
 gpu_pass = None
 depth_pass = None
 try:
@@ -62,7 +63,29 @@ try:
                 _, _, normals, _ = marker.face_values(view.index, view.tris, camera, light)
                 pack = shadow.shadow_map(view.tris, light)
                 model = view.index >= 0
-                expected_cast = shadow.settled(lambda at: shadow.cast_shadow(view, normals, light, pack, at), model)
+                reference_cast_samples = np.stack([
+                    shadow.cast_shadow(view, normals, light, pack, at)
+                    for at in shadow.SAMPLES
+                ])
+                actual_cast_samples = shadow.cast_shadow_samples(
+                    view, normals, light, pack)
+                changed_samples = int(np.count_nonzero(
+                    reference_cast_samples != actual_cast_samples))
+                if changed_samples:
+                    raise AssertionError(
+                        f'{geometry}_{projection.lower()}_{kind}: '
+                        f'batched model sample masks differ at {changed_samples} pixels')
+                model_shadow_samples_nonempty |= bool(reference_cast_samples.any())
+                # Compare settling against the scalar reference path, including
+                # its independent four calls to cast_shadow.
+                expected_cast = shadow.settled(
+                    lambda at: shadow.cast_shadow(view, normals, light, pack, at), model)
+                actual_settled_cast = shadow.settled_samples(actual_cast_samples, model)
+                if not np.array_equal(actual_settled_cast, expected_cast):
+                    changed = int(np.count_nonzero(actual_settled_cast != expected_cast))
+                    raise AssertionError(
+                        f'{geometry}_{projection.lower()}_{kind}: '
+                        f'batched settled model mask differs at {changed} pixels')
                 expected_ground = shadow.settled(lambda at: shadow.ground_shadow(view, light, pack=pack, at=at), ~model)
                 if geometry == 'virtual_ground' and not expected_ground.any():
                     raise AssertionError('Fixture must exercise nonempty ground shadows')
@@ -82,7 +105,16 @@ try:
                         (out / f'{name}-{label}.png').write_bytes(vector.png_bytes(rgb))
                         if iou < .98:
                             raise AssertionError(f'{name} {label}: IoU {iou:.6g} < .98')
-                    report['cases'][name] = {'status': 'passed', **metrics, 'metrics': dict(gpu_pass.last_metrics)}
+                    report['cases'][name] = {
+                        'status': 'passed', **metrics,
+                        'cpu_model_sample_masks_exact': True,
+                        'cpu_settled_model_mask_exact': True,
+                        'cpu_model_sample_pixels': [int(mask.sum()) for mask in actual_cast_samples],
+                        'metrics': dict(gpu_pass.last_metrics),
+                    }
+    if not model_shadow_samples_nonempty:
+        raise AssertionError('Nontrivial fixture must produce a model-shadow sample')
+    report['cpu_model_shadow_samples_nonempty'] = True
     report['status'] = 'passed'
 except Exception as exc:
     report['error'] = repr(exc)

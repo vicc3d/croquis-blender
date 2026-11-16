@@ -51,6 +51,7 @@ class RenderProviders:
     line_strokes: Callable[..., object] | None = None
     construction_strokes: Callable[..., object] | None = None
     simplify: Callable[..., object] | None = None
+    ground_caster_hull: Callable[..., object] | None = None
 
 
 class View:
@@ -113,7 +114,8 @@ def _resize(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
 
 
 def shade_maps(view: View, style: mk.MarkerStyle, shadow_depth_provider=None,
-               shadow_sample_provider=None, face_values_provider=None) -> dict:
+               shadow_sample_provider=None, face_values_provider=None,
+               ground_caster_hull_provider=None) -> dict:
     """What the light does to the view, at the buffer's size: ``values``
     (0 lit, 1 turned, 2 away, 3 cast shadow, -1 nothing; the shadows on
     the ground under the model too), ``plane`` ids (the ground's is the
@@ -134,8 +136,12 @@ def shade_maps(view: View, style: mk.MarkerStyle, shadow_depth_provider=None,
         if shadow_sample_provider is not None:
             cast, ground = shadow_sample_provider(view, normals, light, pack)
         else:
-            cast = sh.settled(lambda at: sh.cast_shadow(view, normals, light, pack, at), model)
-            ground = sh.settled(lambda at: sh.ground_shadow(view, light, pack=pack, at=at), ~model)
+            cast_samples = sh.cast_shadow_samples(view, normals, light, pack)
+            cast = sh.settled_samples(cast_samples, model)
+            ground_samples = sh.ground_shadow_samples(
+                view, light, pack=pack,
+                caster_hull_provider=ground_caster_hull_provider)
+            ground = sh.settled_samples(ground_samples, ~model)
         values = np.where(cast & (values >= 0), 3, values).astype(np.int8)
         values = np.where(ground, 3, values).astype(np.int8)
         plane = np.where(ground, n_planes, plane)
@@ -179,7 +185,7 @@ def fill_layer(view: View, style: mk.MarkerStyle, maps: dict | None = None,
     else:
         factor = mk.paint(ones, maps["values"], maps["plane"], maps["angles"],
                           style, scale, colour=maps["colour"], tone=maps["tone"],
-                          jitter=maps["jitter"])
+                          jitter=maps["jitter"], _in_place=True)
     if fade is not None:
         factor = 255.0 - (255.0 - factor) * fade[:, :, None]
     return _resize(factor, view.width, view.height) / 255.0
@@ -250,9 +256,17 @@ class Layers:
         """The drawing as (H, W, 3) bytes: the paper with its colour, and the
         strokes laid on it by :mod:`.raster`."""
         from . import raster
-        rgb = np.array(self.coloured_sheet(), dtype=np.float64)
+        sheet = self.coloured_sheet()
+        rgb = np.asarray(sheet, dtype=np.float64)
+        # With a fill, coloured_sheet already returned an owned copy. Reuse
+        # it instead of copying the full RGB image again; without a fill the
+        # sheet itself is shared and must stay untouched by rasterization.
+        if sheet is self.sheet:
+            rgb = rgb.copy()
         raster.lay_strokes(rgb, self.strokes, INK)
-        return np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
+        np.rint(rgb, out=rgb)
+        np.clip(rgb, 0, 255, out=rgb)
+        return rgb.astype(np.uint8)
 
     def film_rgba(self) -> np.ndarray:
         """The colour on clear film, (h, w, 4) floats 0..1, where the drawing
@@ -341,6 +355,7 @@ def render_steps(viewport, style: st.LineStyle, width: int, view: View | None = 
     if marker is not None and (marker.enabled or marker.hatching) and len(view.tris):
         maps = shade_maps(view, marker, shadow_depth_provider=providers.shadow_depth,
                           shadow_sample_provider=providers.shadow_sample,
+                          ground_caster_hull_provider=providers.ground_caster_hull,
                           face_values_provider=providers.face_values)
         yield 'shading'
         if marker.enabled:
@@ -390,7 +405,8 @@ def render(*args, **kwargs) -> Layers:
     Accept the original provider keywords for existing callers. New callers can
     pass one ``RenderProviders`` instance instead.
     """
-    names = ("depth", "fill", "shadow_depth", "shadow_sample", "face_values",
+    names = ("depth", "fill", "shadow_depth", "shadow_sample",
+             "ground_caster_hull", "face_values",
              "paper", "subject_mask", "fade", "line_strokes",
              "construction_strokes", "simplify")
     legacy = {name: kwargs.pop(name + "_provider") for name in names

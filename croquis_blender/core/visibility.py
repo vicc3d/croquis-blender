@@ -78,12 +78,12 @@ def _clip_triangles(C: np.ndarray):
 
 
 def depth_buffer(tris: np.ndarray, M: np.ndarray, width: int, height: int,
-                 persp: bool):
+                 persp: bool, include_index: bool = True):
     """``(zbuf, index)``: the nearness q of the nearest surface at every
     pixel, (H, W), -inf where there is none (the background); and which of
     ``tris`` it is, -1 for the background."""
     zbuf = np.full((height, width), -np.inf, dtype=np.float64)
-    index = np.full((height, width), -1, dtype=np.int64)
+    index = np.full((height, width), -1, dtype=np.int64) if include_index else None
     if not len(tris):
         return zbuf, index
     C, src = _clip_triangles(to_clip(tris.reshape(-1, 3), M).reshape(-1, 3, 4))
@@ -100,7 +100,8 @@ def depth_buffer(tris: np.ndarray, M: np.ndarray, width: int, height: int,
     # Small triangles, the most of a detailed model, all at once: every one
     # tested on the pixels of a square that holds its box.
     side = np.maximum(x1 - x0, y1 - y0)
-    zf, xf = zbuf.reshape(-1), index.reshape(-1)
+    zf = zbuf.reshape(-1)
+    xf = index.reshape(-1) if index is not None else None
     done = ~live
     for S in (2, 4, 8, 16, 32):
         group = np.nonzero(live & ~done & (side <= S))[0]
@@ -124,14 +125,27 @@ def depth_buffer(tris: np.ndarray, M: np.ndarray, width: int, height: int,
                 continue
             q = (w0 * Q[g, 0, None] + w1 * Q[g, 1, None] + w2 * Q[g, 2, None])[ok]
             pix = (py * width + px)[ok]
-            tri = np.broadcast_to(src[g, None], ok.shape)[ok]
+            # Ignore candidates that cannot change the depth buffer. Indexed
+            # buffers retain ties because the later triangle must keep winning
+            # the existing stable tie rule; depth-only buffers need strict
+            # improvement only.
+            old = zf[pix]
+            candidate = q >= old if xf is not None else q > old
+            if not candidate.any():
+                continue
+            q, pix = q[candidate], pix[candidate]
             np.maximum.at(zf, pix, q)
-            win = q >= zf[pix]
-            xf[pix[win]] = tri[win]
+            if xf is not None:
+                tri = np.broadcast_to(src[g, None], ok.shape)[ok][candidate]
+                win = q >= zf[pix]
+                xf[pix[win]] = tri[win]
     for t in np.nonzero(~done)[0]:
         xs = np.arange(x0[t], x1[t]) + 0.5
         ys = np.arange(y0[t], y1[t]) + 0.5
-        px, py = np.meshgrid(xs, ys)
+        # The triangle equations broadcast over the row and column axes.
+        # Building two full meshgrid arrays for every remaining triangle is
+        # redundant; these one-dimensional views produce the same operands.
+        px, py = xs[None, :], ys[:, None]
         ax, bx, cx = X[t]
         ay, by, cy = Y[t]
         a = area[t]
@@ -146,7 +160,8 @@ def depth_buffer(tris: np.ndarray, M: np.ndarray, width: int, height: int,
         block = zbuf[y0[t]:y1[t], x0[t]:x1[t]]
         nearer = inside & (q > block)
         block[nearer] = q[nearer]
-        index[y0[t]:y1[t], x0[t]:x1[t]][nearer] = src[t]
+        if index is not None:
+            index[y0[t]:y1[t], x0[t]:x1[t]][nearer] = src[t]
     return zbuf, index
 
 
@@ -232,6 +247,22 @@ def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp,
     on = (ix >= 0) & (ix < width) & (iy >= 0) & (iy < height)
     if persp:
         on &= sq > 0
+    run_provider = getattr(sample_visibility, "visible_runs", None)
+    if run_provider is not None:
+        runs = run_provider(sx, sy, sq, ids, zbuf, width, height, persp)
+        if runs is not None:
+            starts, ends = runs
+            segs = np.stack([sx[starts], sy[starts], sx[ends], sy[ends]], axis=1)
+            mid = (starts + ends) // 2
+            return segs, np.stack([sx[mid], sy[mid], sq[mid]], axis=1)
+        # A failed GPU run pass falls through to the exact legacy CPU path.
+        sample_visibility = None
+        if far3 is None:
+            pad = np.pad(zbuf, 1, mode="constant", constant_values=-np.inf)
+            far3 = np.full_like(zbuf, np.inf)
+            for dy in range(3):
+                for dx in range(3):
+                    np.minimum(far3, pad[dy:dy + height, dx:dx + width], out=far3)
     np.clip(ix, 0, width - 1, out=ix)
     np.clip(iy, 0, height - 1, out=iy)
     if sample_visibility is None:

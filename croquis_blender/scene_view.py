@@ -17,11 +17,15 @@ flat neighbours (a triangulated face) it is not drawn at all.
 """
 from __future__ import annotations
 
+import hashlib
+
 import numpy as np
+from .rendering.contracts import SceneSnapshot, SnapshotMeshInstance
 
 # Re-export the capture and cache API for existing users of scene_view.
 from .scene_geometry import (
-    FLAT_ANGLE, HARD_ANGLE, GeometryCache, _arr, _arrays_exact_equal,
+    FLAT_ANGLE, HARD_ANGLE, GeometryCache, LocalMeshAsset, LocalMeshInstance,
+    _arr, _arrays_exact_equal,
     _cache_hooks, _capture_mesh_core, _geometry_caches,
     _geometry_content_signature, _install_cache_hooks,
     _instance_geometry_signature, _mesh_parts_from_core, _signature_nbytes,
@@ -192,6 +196,9 @@ class BlenderView:
         image_cache.begin_capture()
         geometry_signatures = []
         material_keys = []
+        gpu_local_instances = []
+        gpu_local_complete = True
+        triangle_offset = 0
         cache: dict = {}
 
         def colour_of(rgb):
@@ -203,6 +210,15 @@ class BlenderView:
             obj = inst.object
             if obj.type not in {"MESH", "CURVE", "SURFACE", "META", "FONT"}:
                 continue
+            is_mesh = obj.type == "MESH"
+            # Depsgraph collection/Geometry Nodes instances can represent
+            # evaluated geometry with semantics not captured by one object
+            # matrix. Leave the existing world-space path authoritative.
+            supported_instance = (is_mesh
+                                  and not bool(getattr(inst, "is_instance", False))
+                                  and not bool(getattr(obj, "is_instancer", False)))
+            if not supported_instance:
+                gpu_local_complete = False
             try:
                 mesh = obj.data if obj.type == "MESH" else obj.to_mesh()
             except RuntimeError:
@@ -214,10 +230,18 @@ class BlenderView:
                     obj.to_mesh_clear()
                 continue
             try:
+                cutouts = cutout_slots(obj, mesh)
                 t, tm, h, s, sn = self.cache.geometry(
-                    obj, mesh, inst.matrix_world, cutout_slots(obj, mesh),
-                    reusable_core=(obj.type == "MESH"))
+                    obj, mesh, inst.matrix_world, cutouts,
+                    reusable_core=is_mesh)
                 geometry_signatures.append(self.cache.last_geometry_signature)
+                if supported_instance:
+                    asset = self.cache.local_asset(obj, mesh, cutouts)
+                    if asset is not None and len(asset.triangles) == len(t):
+                        gpu_local_instances.append(LocalMeshInstance(
+                            asset, inst.matrix_world, triangle_offset))
+                    else:
+                        gpu_local_complete = False
                 slots = [ms.material for ms in obj.material_slots] or list(mesh.materials)
                 cols = [material_colour(mt, image_cache) for mt in slots] or [None]
                 per = np.array([colour_of(tuple(round(v, 3) for v in (c or DEFAULT_FACE_COLOR)))
@@ -230,6 +254,7 @@ class BlenderView:
                 hard.append(h)
                 soft.append(s)
                 soft_n.append(sn)
+                triangle_offset += len(t)
             finally:
                 if obj.type != "MESH":
                     obj.to_mesh_clear()
@@ -239,8 +264,43 @@ class BlenderView:
         self._geom = (self._tris, cat(hard, (0, 2, 3)), cat(soft, (0, 2, 3)),
                       cat(soft_n, (0, 2, 3)))
         self.geometry_key = (self.cache, tuple(geometry_signatures))
+        self.gpu_local_instances = tuple(gpu_local_instances)
+        self.gpu_local_complete = bool(gpu_local_complete)
         self.croquis_colours = (self._tris, cat(marker, (0,)).astype(np.int64),
                                 cat(tone, (0,)))
+        # Deduplicate immutable local payloads for the renderer-neutral scene
+        # contract. Instance offsets remain aligned with the world-space
+        # triangle ordering retained above for CPU consumers.
+        local_assets = []
+        asset_indices = {}
+        snapshot_instances = []
+        for instance in self.gpu_local_instances:
+            asset_index = asset_indices.get(instance.asset.key)
+            if asset_index is None:
+                asset_index = len(local_assets)
+                asset_indices[instance.asset.key] = asset_index
+                local_assets.append(instance.asset)
+            snapshot_instances.append(SnapshotMeshInstance(
+                asset_index=asset_index,
+                matrix=instance.matrix,
+                triangle_offset=instance.triangle_offset,
+                triangle_count=len(instance.asset.triangles),
+            ))
+        self.snapshot = SceneSnapshot.from_owned_arrays(
+            triangles=self._tris,
+            hard_edges=self._geom[1],
+            soft_edges=self._geom[2],
+            soft_normals=self._geom[3],
+            marker_colour=self.croquis_colours[1],
+            tone=self.croquis_colours[2],
+            # Stable content token from compact capture signatures and material
+            # keys; avoid hashing world-sized arrays or Python's randomized hash.
+            revision=hashlib.sha256(repr((tuple(geometry_signatures),
+                                          tuple(material_keys))).encode("utf-8")).digest(),
+            local_assets=tuple(local_assets),
+            instances=tuple(snapshot_instances),
+            local_geometry_complete=self.gpu_local_complete,
+        )
         camera.aim_at(self._tris.reshape(-1, 3)[::7])
 
     def hlr_geometry(self):

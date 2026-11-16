@@ -9,12 +9,13 @@ import numpy as np
 
 from .. import contracts
 from ..preparation import FrameFields, GeometryPreparation
-from ...core import compose, drawing, presets, strokes
+from ...core import compose, drawing, marker as marker_core, presets, strokes
 from .depth import GpuDepthPass
 from .paint import GpuPaintPass
 from .strokes import GpuStrokePass
 from .visibility import GpuVisibilityPass
 from .shadow import GpuShadowPass
+from .face_maps import GpuFaceMapPass
 
 
 _SIMPLIFIED_CACHE_MAX_ENTRIES = 4
@@ -46,6 +47,7 @@ class GpuRenderer:
         self.paint_pass = GpuPaintPass()
         self.stroke_pass = GpuStrokePass()
         self.shadow_pass = GpuShadowPass()
+        self.face_map_pass = GpuFaceMapPass()
         self.shadow_depth_metrics = []
         self.preparation = GeometryPreparation()
         self.fields = FrameFields()
@@ -69,6 +71,7 @@ class GpuRenderer:
         self.paint_pass.close()
         self.stroke_pass.close()
         self.shadow_pass.close()
+        self.face_map_pass.close()
         self.shadow_depth_metrics.clear()
         self.preparation.clear()
         self.fields.clear()
@@ -93,6 +96,7 @@ class GpuRenderer:
         self.visibility_pass.upload_bytes = 0
         self.visibility_pass.readback_bytes = 0
         self.shadow_depth_metrics = []
+        self.face_map_pass.last_metrics = {}
         self.watercolour_deferred = False
         self._simplified_frame_hits = 0
         self._simplified_frame_misses = 0
@@ -100,9 +104,12 @@ class GpuRenderer:
         s = presets.clean(settings)
         width, height = drawing.drawing_size(viewport.camera, request.width)
         geometry_key = getattr(viewport, 'geometry_key', None)
+        local_instances = (getattr(viewport, 'gpu_local_instances', None)
+                           if getattr(viewport, 'gpu_local_complete', False) else None)
         def view_depth_provider(triangles, matrix, w, h, perspective):
             return self.depth_pass.render(triangles, matrix, w, h, perspective,
-                                          geometry_key=geometry_key)
+                                          geometry_key=geometry_key,
+                                          local_instances=local_instances)
         view_key = (geometry_key, width, height, tuple(drawing.vis.clip_matrix(viewport.camera).reshape(-1)))
         reused_view = geometry_key is not None and view_key == self._view_key
         if reused_view:
@@ -132,20 +139,49 @@ class GpuRenderer:
             self._construction_cache.clear()
             material_resolution_ms = (time.perf_counter() - resolved_started) * 1000
         self.shadow_pass.preparation = self.preparation
+        face_tables = {}
+
+        def face_values_provider(index, triangles, camera, light):
+            result = self.preparation.face_values(index, triangles, camera, light)
+            normals, plane_of = result[2], result[3]
+            lit = normals @ np.asarray(light, dtype=np.float64)
+            face_tables["values"] = np.where(lit > .45, 0,
+                                             np.where(lit > -.05, 1, 2)).astype(np.float32)
+            face_tables["planes"] = np.asarray(plane_of, dtype=np.float32)
+            material_tables = getattr(viewport, "croquis_colours", None)
+            if material_tables is not None and len(material_tables) >= 3:
+                face_tables["colours"] = np.asarray(material_tables[1], dtype=np.float32)
+                face_tables["tones"] = np.asarray(material_tables[2], dtype=np.float32)
+            else:
+                face_tables["colours"] = face_tables["tones"] = None
+            return result
         preparation_ms = (time.perf_counter() - preparation_started) * 1000.0
         yield 'geometry_preparation'
 
         def fill_provider(fill_view, marker, maps, fade):
+            resident_maps = None
+            resident_eligible = (
+                not marker.shadows and not marker.hatching
+                and marker.medium == "marker" and len(fill_view.tris) > 0
+                and marker_core.colour_mode(marker) != "contrast"
+                and self.depth_pass.texture is not None
+                and bool(face_tables.get("values") is not None)
+                and not getattr(fill_view, "_exact_material_ids", False))
+            if resident_eligible:
+                resident_maps = self.face_map_pass.render(
+                    self.depth_pass.texture, face_tables["values"], face_tables["planes"],
+                    face_tables.get("colours"), face_tables.get("tones"))
             texture = self.paint_pass.render(
                 maps["values"], plane=maps["plane"], angles=maps["angles"],
                 jitter=maps["jitter"], colour=maps["colour"], tone=maps["tone"],
                 style=marker, scale=fill_view.bh / 1000.0, fade=fade,
-                medium=marker.medium)
+                medium=marker.medium, resident_maps=resident_maps)
             return texture
 
         def shadow_depth_provider(triangles, matrix, width, height, perspective):
             result = self.shadow_depth_pass.render(triangles, matrix, width, height, perspective,
-                                                   geometry_key=geometry_key)
+                                                   geometry_key=geometry_key,
+                                                   local_instances=local_instances)
             self.shadow_pass.shadow_texture = self.shadow_depth_pass.texture
             self.shadow_depth_metrics.append(result[2])
             return result
@@ -223,7 +259,7 @@ class GpuRenderer:
                 fill=fill_provider,
                 shadow_depth=shadow_depth_provider,
                 shadow_sample=self.shadow_pass.render,
-                face_values=self.preparation.face_values,
+                face_values=face_values_provider,
                 paper=self.fields.paper, fade=self.fields.fade,
                 line_strokes=line_strokes_provider,
                 construction_strokes=construction_provider,
@@ -239,13 +275,18 @@ class GpuRenderer:
         yield 'stroke_composition'
         total_ms = (time.perf_counter() - started) * 1000.0
         reference_ids = bool(getattr(view, '_exact_material_ids', False))
+        resident_face_maps_used = bool(
+            self.paint_pass.last_diagnostics.get("resident_map_readback_bytes") == 0
+            and self.paint_pass.last_diagnostics.get("resident_map_binding_bytes", 0) > 0)
         passes = {"depth": "gpu_raster", "triangle_id_raster": "gpu_raster",
                   "triangle_id": ('cpu_reference_cached_by_view' if reference_ids else 'gpu_raster'),
                   "material_surface_resolution": ('cpu_reference_cached_by_view'
                       if reference_ids else 'gpu_triangle_id'),
                   "edge_sample_visibility": "gpu_compute",
                   "edge_clipping_runs_outlines": "cpu_legacy",
-                  "face_value_plane_angle_maps": "cpu_legacy",
+                  "face_value_plane_angle_maps": (
+                      "gpu_face_value_plane_maps_cpu_angles"
+                      if resident_face_maps_used else "cpu_legacy"),
                   "shadow_depth_map": ("gpu_raster"
                                        if self.shadow_depth_metrics else "cpu_legacy"),
                   "shadow_classification_and_settling": "gpu_compute",
@@ -276,6 +317,8 @@ class GpuRenderer:
                                 "visibility_readback_bytes": self.visibility_pass.readback_bytes,
                                 "shadow_depth_passes": list(self.shadow_depth_metrics),
                                 "shadow_sampling": self.shadow_pass.last_metrics,
+                                "face_maps": dict(self.face_map_pass.last_metrics),
+                                "resident_face_maps_used": resident_face_maps_used,
                                 "watercolour_deferred": self.watercolour_deferred,
                                 "stroke_rasterization": self.stroke_pass.last_metrics,
                                 "cpu_fallback": False,

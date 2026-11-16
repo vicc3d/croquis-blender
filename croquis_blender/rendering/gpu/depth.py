@@ -71,7 +71,8 @@ class GpuDepthPass:
             self._projector.close()
             self._projector = None
 
-    def render(self, triangles, mvp, width, height, perspective, geometry_key=None):
+    def render(self, triangles, mvp, width, height, perspective, geometry_key=None,
+               local_instances=None):
         import gpu
         ensure_context()
         # A CPU fallback or empty input must not expose the last native map to
@@ -87,7 +88,8 @@ class GpuDepthPass:
         if len(triangles) and self._projector is not None:
             try:
                 zbuf, index, metrics, self.texture = self._projector.render(
-                    triangles, mvp, width, height, perspective, geometry_key)
+                    triangles, mvp, width, height, perspective, geometry_key,
+                    local_instances=local_instances)
                 return zbuf, index, metrics
             except ValueError as exc:
                 self._projector_error = str(exc)
