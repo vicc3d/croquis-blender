@@ -45,6 +45,7 @@ class RenderProviders:
     shadow_depth: Callable[..., object] | None = None
     shadow_sample: Callable[..., object] | None = None
     face_values: Callable[..., object] | None = None
+    long_axis_angles: Callable[..., object] | None = None
     paper: Callable[..., object] | None = None
     subject_mask: Callable[..., object] | None = None
     fade: Callable[..., object] | None = None
@@ -115,7 +116,8 @@ def _resize(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
 
 def shade_maps(view: View, style: mk.MarkerStyle, shadow_depth_provider=None,
                shadow_sample_provider=None, face_values_provider=None,
-               ground_caster_hull_provider=None) -> dict:
+               ground_caster_hull_provider=None,
+               long_axis_angles_provider=None) -> dict:
     """What the light does to the view, at the buffer's size: ``values``
     (0 lit, 1 turned, 2 away, 3 cast shadow, -1 nothing; the shadows on
     the ground under the model too), ``plane`` ids (the ground's is the
@@ -126,45 +128,77 @@ def shade_maps(view: View, style: mk.MarkerStyle, shadow_depth_provider=None,
     face_values = face_values_provider or mk.face_values
     values, plane, normals, plane_of = face_values(view.index, view.tris,
                                                   view.camera, light)
+    resident_face_maps_deferred = values is None
+    if resident_face_maps_deferred and style.hatching:
+        raise ValueError("resident face maps cannot defer CPU maps for hatching")
+    if (resident_face_maps_deferred and style.shadows
+            and shadow_sample_provider is None):
+        raise ValueError("resident shadow maps require a GPU shadow provider")
     n_planes = int(plane_of.max()) + 1 if len(plane_of) else 0
+    resident_shadow_flags = None
+    model = None
     if style.shadows and len(view.tris):
         pack = sh.shadow_map(view.tris, light, depth_provider=shadow_depth_provider)
         # Each shadow looked at four points of a pixel and settled within
         # where it falls (the model, the ground): no moiré of dots where a
         # railing's bars cast stripes finer than the pixels.
-        model = view.index >= 0
         if shadow_sample_provider is not None:
-            cast, ground = shadow_sample_provider(view, normals, light, pack)
+            shadow_result = shadow_sample_provider(view, normals, light, pack)
         else:
             cast_samples = sh.cast_shadow_samples(view, normals, light, pack)
+            model = view.index >= 0
             cast = sh.settled_samples(cast_samples, model)
             ground_samples = sh.ground_shadow_samples(
                 view, light, pack=pack,
                 caster_hull_provider=ground_caster_hull_provider)
             ground = sh.settled_samples(ground_samples, ~model)
-        values = np.where(cast & (values >= 0), 3, values).astype(np.int8)
-        values = np.where(ground, 3, values).astype(np.int8)
-        plane = np.where(ground, n_planes, plane)
+            shadow_result = (cast, ground)
+        if isinstance(shadow_result, dict) and "resident_shadow_flags" in shadow_result:
+            if not resident_face_maps_deferred:
+                raise ValueError("resident shadow flags require deferred CPU face maps")
+            resident_shadow_flags = shadow_result["resident_shadow_flags"]
+        else:
+            if resident_face_maps_deferred:
+                raise ValueError("deferred face maps require resident shadow flags")
+            if model is None:
+                model = view.index >= 0
+            cast, ground = shadow_result
+            values = np.where(cast & (values >= 0), 3, values).astype(np.int8)
+            values = np.where(ground, 3, values).astype(np.int8)
+            plane = np.where(ground, n_planes, plane)
     colour = tone = None
-    model = view.index >= 0
-    ix = np.clip(view.index, 0, None)
-    if view.colour is not None:
-        colour = np.where(model, view.colour[ix], -1)
-    if view.tone is not None:
-        tone = np.where(model, view.tone[ix], -1.0)
+    if not resident_face_maps_deferred:
+        if model is None:
+            model = view.index >= 0
+        ix = np.clip(view.index, 0, None)
+        if view.colour is not None:
+            colour = np.where(model, view.colour[ix], -1)
+        if view.tone is not None:
+            tone = np.where(model, view.tone[ix], -1.0)
     angles = mk.stroke_angles(normals, plane_of, n_planes, view.camera,
                               view.M, view.bw, view.bh)
     angles = np.r_[angles[:n_planes],
                    mk.level_angle(view.camera, view.M, view.bw, view.bh)]
     # Long, narrow areas (boards, slats): along their length.
-    angles = mk.long_axis_angles(np.where(plane < n_planes, plane, -1), angles)
+    if resident_face_maps_deferred:
+        if long_axis_angles_provider is not None:
+            angles = long_axis_angles_provider(view, plane_of, angles)
+        else:
+            angles = mk.long_axis_angles_from_face_ids(view.index, plane_of, angles)
+    else:
+        angles = mk.long_axis_angles(np.where(plane < n_planes, plane, -1), angles)
     if style.natural:
         rng = np.random.default_rng(97)
         jitter = rng.normal(0.0, 0.14, len(angles))
     else:
         jitter = np.zeros(len(angles))
+    if resident_face_maps_deferred:
+        # The resident GPU map supplies value/plane/colour/tone to paint.
+        # Long-axis moments may be reduced from the resident ID attachment.
+        plane = None
     return {"values": values, "plane": plane, "angles": angles,
-            "jitter": jitter, "colour": colour, "tone": tone}
+            "jitter": jitter, "colour": colour, "tone": tone,
+            "resident_shadow_flags": resident_shadow_flags}
 
 
 def fill_layer(view: View, style: mk.MarkerStyle, maps: dict | None = None,
@@ -356,7 +390,8 @@ def render_steps(viewport, style: st.LineStyle, width: int, view: View | None = 
         maps = shade_maps(view, marker, shadow_depth_provider=providers.shadow_depth,
                           shadow_sample_provider=providers.shadow_sample,
                           ground_caster_hull_provider=providers.ground_caster_hull,
-                          face_values_provider=providers.face_values)
+                          face_values_provider=providers.face_values,
+                          long_axis_angles_provider=providers.long_axis_angles)
         yield 'shading'
         if marker.enabled:
             if providers.fill is None:

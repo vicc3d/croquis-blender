@@ -10,10 +10,11 @@ from bpy.props import EnumProperty, StringProperty
 
 from . import i18n, props
 from . import scene_view as sv
+from .rendering import PROCESSING_CPU_GPU, create_renderer
 
 IMAGE_NAME = "Croquis"
 #: The last drawing's layers, to save as SVG or PDF without drawing again.
-_last = {"layers": None}
+_last = {"layers": None, "renderer": None, "backend": None}
 FORMATS = [("PNG", "PNG", "The drawing as a picture"),
            ("SVG", "SVG in layers", "Paper, colour and the ink as vector paths"),
            ("PDF", "PDF", "One page at 300 dpi, the ink as vector paths")]
@@ -39,10 +40,15 @@ def last_layers():
     return _last["layers"]
 
 
-def camera_for(context, source: str):
+def last_backend():
+    """The backend that produced the last drawing, or ``None``."""
+    return _last["backend"]
+
+
+def camera_for(context, source: str, scene=None):
     """``(camera, None)`` or ``(None, why)``."""
     depsgraph = context.evaluated_depsgraph_get()
-    scene = context.scene
+    scene = scene or props.scene_for_context(context)
     if source == "camera":
         if scene.camera is None:
             return None, "The scene has no camera: add one, or draw from this view"
@@ -60,27 +66,44 @@ def camera_for(context, source: str):
     return sv.camera_from_view(region, area.spaces.active.region_3d), None
 
 
-def draw(context, settings=None, width: int | None = None):
+def draw(context, settings=None, width: int | None = None, scene=None):
     """The drawing of the view as Croquis's layers, and how long it took.
     Raises ``ValueError`` when there is nothing to draw from."""
     from .core import paper as pp
-    from .rendering import CpuRenderer, RenderRequest
-    s = props.settings_dict(settings or context.scene.croquis)
-    camera, why = camera_for(context, (settings or context.scene.croquis).source)
+    from .rendering import RenderRequest
+    scene = scene or props.scene_for_context(context)
+    if scene is None:
+        raise ValueError("Croquis needs a scene")
+    if scene is not context.scene:
+        with context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+            return draw(context, settings=settings, width=width, scene=scene)
+    source_settings = settings or scene.croquis
+    s = props.settings_dict(source_settings)
+    camera, why = camera_for(context, source_settings.source, scene=scene)
     if camera is None:
         raise ValueError(why)
     t = time.perf_counter()
-    view_src = sv.BlenderView(context, context.evaluated_depsgraph_get(), camera)
-    if not len(view_src):
-        raise ValueError("Nothing to draw: the scene has no visible mesh")
-    pp.IMAGE_READER = _read_image
-    if width is None:
-        width = s["size"] or s["custom_width"]
-    s["paper_image"] = bpy.path.abspath(s["paper_image"]) if s["paper_image"] else ""
-    layers, _passes, _timings = CpuRenderer().render(
-        view_src, RenderRequest(width=width,
-                                transparent=context.scene.render.film_transparent,
-                                purpose="export", settings=s), s)
+    renderer = create_renderer(getattr(source_settings, "processing_mode", PROCESSING_CPU_GPU))
+    try:
+        view_src = sv.BlenderView(context, context.evaluated_depsgraph_get(), camera)
+        if not len(view_src):
+            raise ValueError("Nothing to draw: the scene has no visible mesh")
+        pp.IMAGE_READER = _read_image
+        if width is None:
+            width = s["size"] or s["custom_width"]
+        s["paper_image"] = bpy.path.abspath(s["paper_image"]) if s["paper_image"] else ""
+        layers, passes, timings = renderer.render(
+            view_src, RenderRequest(width=width,
+                                    transparent=scene.render.film_transparent,
+                                    purpose="export", settings=s), s)
+    except Exception:
+        renderer.close()
+        raise
+    previous = _last.get("renderer")
+    _last.update(layers=layers, renderer=renderer,
+                 backend=renderer.backend, passes=passes, timings=timings)
+    if previous is not None:
+        previous.close()
     return layers, time.perf_counter() - t
 
 
@@ -162,13 +185,15 @@ class CROQUIS_OT_draw(bpy.types.Operator):
     bl_idname = "croquis.draw"
     bl_label = "Draw the view"
     bl_options = {"REGISTER"}
+    scene_name: StringProperty(name="Scene", options={"HIDDEN"})
 
     def execute(self, context):
         wm = context.window_manager
         wm.progress_begin(0, 1)
         try:
-            layers, secs = draw(context)
-        except ValueError as exc:
+            scene = props.scene_for_context(context, self.scene_name)
+            layers, secs = draw(context, scene=scene)
+        except (ValueError, RuntimeError) as exc:
             self.report({"WARNING"}, i18n.tr(str(exc)))
             return {"CANCELLED"}
         finally:
@@ -234,6 +259,10 @@ def register() -> None:
 
 
 def unregister() -> None:
+    renderer = _last.get("renderer")
+    if renderer is not None:
+        renderer.close()
+    _last.update(layers=None, renderer=None, backend=None)
     del bpy.types.Scene.croquis_last
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

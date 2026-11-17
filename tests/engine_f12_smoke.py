@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 out = Path(os.environ["CROQUIS_TEST_OUT"])
 out.mkdir(parents=True, exist_ok=True)
-result = {"status": "failed", "suite": "engine_f12", "scope": "f12_published_exr_gpu_depth_hybrid",
+result = {"status": "failed", "suite": "engine_f12", "scope": "f12_published_exr_cpu_and_hybrid",
           "backend_requested": os.getenv("CROQUIS_GPU_BACKEND") or None, "cpu_fallback": False,
           "cases": {}}
 registered = False
@@ -111,7 +111,10 @@ try:
         scene.render.film_transparent = transparent
         settings.opacity = opacity
         bpy.context.view_layer.update()
+        settings.processing_mode = "cpu"
         cpu_layers, cpu_elapsed = ops.draw(bpy.context, settings=settings, width=WIDTH)
+        if ops.last_backend() != "cpu":
+            raise AssertionError(f"CPU reference draw used {ops.last_backend()!r}")
         # Independent CPU expected values: the saved legacy layers, not the
         # engine's own Combined conversion helper.
         if transparent:
@@ -144,6 +147,8 @@ try:
         # users receive and avoids treating a callback-only rect as success.
         exr_path = out / f"{case_name}.exr"
         scene.render.filepath = str(exr_path)
+        f12_mode = "cpu" if case_name == cases[0][0] else "cpu_gpu"
+        settings.processing_mode = f12_mode
         op_status = bpy.ops.render.render(write_still=True)
         if "FINISHED" not in op_status or not exr_path.is_file():
             raise AssertionError(f"F12 EXR publication failed: status={op_status}, exists={exr_path.is_file()}")
@@ -227,6 +232,7 @@ try:
                 "transparent_pixels": int((actual[:, :, 3] == 0).sum()),
                 "partial_alpha_pixels": int(((actual[:, :, 3] > 0) & (actual[:, :, 3] < 1)).sum()),
                 "file": str(exr_path), "cpu_draw_seconds": cpu_elapsed,
+                "processing_mode": f12_mode,
                 "diff_artifact": str(out / f"{case_name}-f12-diff.npz"),
                 "passes": {"Combined": "F12 published OPEN_EXR file"}}
         result["cases"][case_name] = case

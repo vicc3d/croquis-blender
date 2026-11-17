@@ -31,6 +31,7 @@ def fixture(kind):
                       (0.0, 0.78, -0.25)), dtype=np.float64)
     second = tri.copy()
     matrix = np.eye(4, dtype=np.float64)
+    perspective = False
     if kind == "separated_material_planes":
         second[:, 2] += 0.10
     elif kind == "near_coincident":
@@ -47,9 +48,34 @@ def fixture(kind):
         second = tri.copy()
         second[:, 2] -= 1.0e-13
         matrix[:3, :3] *= 1.0 / scale
+    elif kind == "partial_overlap":
+        second[:, :2] = tri[:, :2] * 0.45 + np.asarray((0.04, -0.03))
+    elif kind == "perspective_partial_overlap":
+        second[:, :2] = tri[:, :2] * 0.45 + np.asarray((0.04, -0.03))
+        matrix[3, 2] = 0.2
+        matrix[3, 3] = 1.0
+        perspective = True
+    elif kind == "coincident_reverse_order":
+        return np.ascontiguousarray(np.stack((second, tri))), matrix, perspective
+    elif kind == "multiple_coplanar_materials":
+        third = tri.copy()
+        third[:, :2] = tri[:, :2] * 0.35 + np.asarray((-0.03, 0.02))
+        return np.ascontiguousarray(np.stack((tri, second, third))), matrix, perspective
+    elif kind == "many_separated_one_tie":
+        planes = []
+        for index, offset in enumerate(np.linspace(-0.45, 0.45, 10)):
+            separated = tri.copy()
+            column, row = index % 4, index // 4
+            centre = np.asarray((-0.66 + 0.44 * column,
+                                 -0.63 + 0.63 * row))
+            separated[:, :2] = separated[:, :2] * 0.20 + centre
+            separated[:, 2] += offset
+            planes.append(separated)
+        planes.append(planes[-1].copy())
+        return np.ascontiguousarray(np.stack(planes)), matrix, perspective
     elif kind != "coincident":
         raise ValueError(f"unknown fixture: {kind}")
-    return np.ascontiguousarray(np.stack((tri, second))), matrix
+    return np.ascontiguousarray(np.stack((tri, second))), matrix, perspective
 
 
 try:
@@ -65,19 +91,21 @@ try:
     from croquis_blender.rendering.preparation import GeometryPreparation
 
     width, height = 96, 72
-    # Distinct material IDs with the same tone class make the ambiguity
-    # decision depend on material identity, not incidental tone thresholds.
-    colours = np.asarray((0, 1), dtype=np.int64)
-    tones = np.asarray((0.5, 0.5), dtype=np.float64)
     depth_pass = GpuDepthPass()
     for kind in ("coincident", "near_coincident",
                  "distant_origin_near_coincident", "small_scale_near_coincident",
-                 "separated_material_planes"):
-        triangles, matrix = fixture(kind)
+                 "separated_material_planes", "partial_overlap",
+                 "perspective_partial_overlap", "coincident_reverse_order",
+                 "multiple_coplanar_materials", "many_separated_one_tie"):
+        triangles, matrix, perspective = fixture(kind)
+        # Distinct colours and identical tone classes make ambiguity depend on
+        # material identity; the three-face fixture exercises more than a pair.
+        colours = np.arange(len(triangles), dtype=np.int64)
+        tones = np.full(len(triangles), 0.5, dtype=np.float64)
         cpu_z, cpu_ids = visibility.depth_buffer(
-            triangles, matrix, width, height, persp=False)
+            triangles, matrix, width, height, persp=perspective)
         gpu_z, gpu_ids, metrics = depth_pass.render(
-            triangles, matrix, width, height, False,
+            triangles, matrix, width, height, perspective,
             geometry_key=("gpu-material-ties", kind, width, height))
         if metrics.get("cpu_fallback") or not str(metrics.get("projection", "")).startswith("gpu_fp64"):
             raise AssertionError(f"{kind}: expected native GPU depth/ID path, got {metrics}")
@@ -86,6 +114,18 @@ try:
         prep.prepare(triangles, key=("material-tie", kind))
         requires_reference = prep.needs_material_resolution(
             colours, tones, material_key=("two-materials", kind))
+        candidate_faces = prep.material_resolution_candidates(
+            colours, tones, material_key=("two-materials", kind))
+        if not candidate_faces.flags.writeable:
+            candidate_cache_hit = prep.material_resolution_candidates(
+                colours, tones, material_key=("two-materials", kind)) is candidate_faces
+        else:
+            candidate_cache_hit = False
+        if (candidate_faces.shape != (len(triangles),)
+                or bool(candidate_faces.any()) != bool(requires_reference)
+                or not candidate_cache_hit):
+            raise AssertionError(
+                f"{kind}: ambiguous-face candidate cache disagrees with classifier")
         visible = (cpu_ids >= 0) | (gpu_ids >= 0)
         mismatch = visible & (cpu_ids != gpu_ids)
         mismatch_count = int(mismatch.sum())
@@ -96,11 +136,92 @@ try:
             raise AssertionError("separated material planes unexpectedly require CPU reference IDs")
         if kind != "separated_material_planes" and not requires_reference:
             raise AssertionError(f"{kind}: overlapping material tie was not classified for CPU reference IDs")
+        mismatched_ids = np.unique(np.r_[cpu_ids[mismatch], gpu_ids[mismatch]])
+        mismatched_ids = mismatched_ids[mismatched_ids >= 0]
+        mismatch_faces_outside_candidates = int(
+            np.count_nonzero(~candidate_faces[mismatched_ids]))
+        if mismatch_faces_outside_candidates:
+            raise AssertionError(
+                f"{kind}: candidate face groups missed {mismatch_faces_outside_candidates} "
+                "faces participating in GPU/CPU ID mismatches")
+        if kind == "many_separated_one_tie":
+            candidate_fraction = float(candidate_faces.mean())
+            if candidate_fraction >= 0.25:
+                raise AssertionError(
+                    f"one material tie marked too many faces as candidates: "
+                    f"{candidate_faces.sum()}/{len(candidate_faces)}")
+        else:
+            candidate_fraction = float(candidate_faces.mean()) if len(candidate_faces) else 0.0
+
+        if not depth_pass.upload_reference_id_candidates(
+                cpu_ids, gpu_ids, candidate_faces):
+            raise AssertionError(f"{kind}: candidate ID repair could not access R32UI")
+        repair_metrics = dict(depth_pass.last_id_repair_metrics)
+        repaired_framebuffer = gpu.types.GPUFrameBuffer(
+            color_slots=[depth_pass.id_texture])
+        with repaired_framebuffer.bind():
+            encoded = np.frombuffer(repaired_framebuffer.read_color(
+                0, 0, width, height, 1, 0, "UINT"), dtype=np.uint32,
+                count=width * height).reshape(height, width)[::-1].copy()
+        repaired_framebuffer = None
+        repaired_ids = np.where(encoded == 0, -1,
+                                encoded.astype(np.int64) - 1)
+        if not np.array_equal(repaired_ids, cpu_ids):
+            raise AssertionError(
+                f"{kind}: candidate repair did not make R32UI authoritative; "
+                f"metrics={repair_metrics}")
+        if (mismatch_count and repair_metrics.get("strategy") != "sparse_candidate_pixels"):
+            raise AssertionError(
+                f"{kind}: sparse candidate repair unexpectedly used a full upload: "
+                f"{repair_metrics}")
+        if (repair_metrics.get("upload_bytes", 0)
+                > repair_metrics.get("full_upload_bytes", 0)):
+            raise AssertionError(f"{kind}: ID repair transferred more than the full map")
+
+        fallback_metrics = None
+        if mismatch_count:
+            # Simulate an incomplete candidate classifier. The repair must
+            # fail closed to the established full reference upload rather
+            # than leave even one divergent resident ID behind.
+            if not depth_pass.upload_reference_id_candidates(
+                    cpu_ids, gpu_ids, np.zeros_like(candidate_faces)):
+                raise AssertionError(f"{kind}: fail-closed ID repair could not access R32UI")
+            fallback_metrics = dict(depth_pass.last_id_repair_metrics)
+            if (fallback_metrics.get("strategy") != "full_reference_upload"
+                    or fallback_metrics.get("fallback_reason")
+                    != "reference_mismatch_outside_candidate_faces"):
+                raise AssertionError(
+                    f"{kind}: incomplete candidates did not trigger a full ID repair: "
+                    f"{fallback_metrics}")
+            repaired_framebuffer = gpu.types.GPUFrameBuffer(
+                color_slots=[depth_pass.id_texture])
+            with repaired_framebuffer.bind():
+                encoded = np.frombuffer(repaired_framebuffer.read_color(
+                    0, 0, width, height, 1, 0, "UINT"), dtype=np.uint32,
+                    count=width * height).reshape(height, width)[::-1].copy()
+            repaired_framebuffer = None
+            repaired_ids = np.where(encoded == 0, -1,
+                                    encoded.astype(np.int64) - 1)
+            if not np.array_equal(repaired_ids, cpu_ids):
+                raise AssertionError(
+                    f"{kind}: full fallback did not make R32UI authoritative")
+            if (depth_pass._projector is not None
+                    and depth_pass.id_texture is not depth_pass._projector.id_texture):
+                raise AssertionError(
+                    f"{kind}: full fallback replaced the projector's resident texture alias")
 
         pixel_pairs = Counter((int(cpu_ids[y, x]), int(gpu_ids[y, x]))
                               for y, x in zip(*np.nonzero(mismatch)))
         report["cases"][kind] = {
             "requires_cpu_reference_material_ids": bool(requires_reference),
+            "candidate_face_ids": np.flatnonzero(candidate_faces).astype(int).tolist(),
+            "candidate_face_count": int(candidate_faces.sum()),
+            "candidate_face_fraction": candidate_fraction,
+            "candidate_mask_cached_read_only": bool(candidate_cache_hit),
+            "mismatch_faces_outside_candidates": mismatch_faces_outside_candidates,
+            "repaired_attachment_matches_cpu_reference": True,
+            "id_repair": repair_metrics,
+            "fail_closed_fallback": fallback_metrics,
             "cpu_gpu_id_mismatch_pixels": mismatch_count,
             "mismatch_pairs_cpu_then_gpu": [
                 {"cpu_id": pair[0], "gpu_id": pair[1], "pixels": count}
@@ -111,11 +232,92 @@ try:
                 np.max(np.abs(cpu_z[(cpu_ids == gpu_ids) & (cpu_ids >= 0)]
                               - gpu_z[(cpu_ids == gpu_ids) & (cpu_ids >= 0)]),
                        initial=0.0)),
+            "perspective": bool(perspective),
+            "triangle_count": len(triangles),
             "projection": metrics.get("projection"),
         }
+
+    # Exercise candidate resolution through the renderer's public generator.
+    # The test fails if its material ambiguity path asks the CPU reference to
+    # rasterize all faces instead of the two faces in the selected group.
+    from croquis_blender.core import presets
+    from croquis_blender.rendering.contracts import RenderRequest
+    from croquis_blender.rendering.gpu.renderer import GpuRenderer
+    from croquis_blender.scene_view import Camera
+
+    triangles, matrix, perspective = fixture("many_separated_one_tie")
+    colours = np.arange(len(triangles), dtype=np.int64)
+    tones = np.full(len(triangles), 0.5, dtype=np.float64)
+    camera = Camera(np.eye(4), np.eye(4), perspective, width / height)
+
+    class CandidateViewport:
+        scene = bpy.context.scene
+        geometry_key = ("material-candidate-resolution", width, height)
+        material_key = ("material-candidate-resolution", width, height)
+        gpu_local_complete = False
+        gpu_local_instances = None
+        croquis_colours = (triangles, colours, tones)
+
+        def hlr_geometry(self):
+            empty_edges = np.empty((0, 2, 3), dtype=np.float64)
+            return triangles, empty_edges, empty_edges, empty_edges
+
+    viewport = CandidateViewport()
+    viewport.camera = camera
+    renderer = GpuRenderer()
+    depth_calls = []
+    reference_depth_buffer = visibility.depth_buffer
+
+    def track_reference_faces(candidate_triangles, *args, **kwargs):
+        depth_calls.append(len(candidate_triangles))
+        return reference_depth_buffer(candidate_triangles, *args, **kwargs)
+
+    steps = None
+    try:
+        visibility.depth_buffer = track_reference_faces
+        steps = renderer.render_steps(
+            viewport, RenderRequest(width),
+            presets.apply_preset(presets.DEFAULTS, "colour_marker"))
+        if next(steps) != "depth_visibility":
+            raise AssertionError("renderer did not reach depth visibility")
+        if next(steps) != "geometry_preparation":
+            raise AssertionError("renderer did not finish material ID preparation")
+        expected_candidate_count = int(np.count_nonzero(
+            renderer.preparation.material_resolution_candidates(
+                colours, tones, material_key=viewport.material_key)))
+        if expected_candidate_count != 2:
+            raise AssertionError(
+                f"separated fixture should select two faces, got {expected_candidate_count}")
+        if depth_calls != [expected_candidate_count]:
+            raise AssertionError(
+                "material resolution rasterized a full frame of faces instead of "
+                f"only candidates: calls={depth_calls}, candidates={expected_candidate_count}, "
+                f"total_faces={len(triangles)}")
+        candidate_resolution = dict(renderer._view.depth_metrics)
+        if (candidate_resolution.get("triangle_id_repair")
+                not in ("no_id_changes", "sparse_candidate_pixels")):
+            raise AssertionError(
+                f"candidate-only material resolution did not reach the safe path: "
+                f"{candidate_resolution}")
+        report["candidate_only_renderer_resolution"] = {
+            "status": "passed",
+            "total_faces": len(triangles),
+            "candidate_faces": expected_candidate_count,
+            "cpu_depth_buffer_face_counts": depth_calls,
+            "depth_metrics": candidate_resolution,
+        }
+    finally:
+        visibility.depth_buffer = reference_depth_buffer
+        if steps is not None:
+            steps.close()
+        renderer.close()
+
     report.update({"status": "passed", "backend": backend,
                    "resolution": [width, height],
                    "material_ids": colours.tolist(),
+                   "candidate_scope": (
+                       "conservative rounded plane groups; exact hybrid reference "
+                       "still resolves the full image"),
                    "reference": "croquis_blender.core.visibility.depth_buffer"})
 except Exception as exc:
     report["error"] = repr(exc)

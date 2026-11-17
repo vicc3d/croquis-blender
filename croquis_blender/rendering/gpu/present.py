@@ -16,6 +16,24 @@ class ViewportPresenter:
     def close(self):
         self._batch = self._shader = None
 
+    @staticmethod
+    def texture_from_rgba(pixels):
+        """Upload completed CPU pixels for display in Blender's viewport.
+
+        This is a presentation upload only; the CPU processing mode does not
+        instantiate or dispatch Croquis GPU calculation passes.
+        """
+        import gpu
+        import numpy as np
+
+        rgba = np.ascontiguousarray(pixels, dtype=np.float32)
+        if rgba.ndim != 3 or rgba.shape[2] != 4:
+            raise ValueError("viewport presentation expects an H×W×4 RGBA array")
+        height, width = rgba.shape[:2]
+        return gpu.types.GPUTexture(
+            (width, height), format="RGBA32F",
+            data=gpu.types.Buffer("FLOAT", rgba.shape, rgba))
+
     def draw(self, texture, scene=None, *, image_aspect=None, viewport_aspect=None,
              image_rect=None):
         import gpu

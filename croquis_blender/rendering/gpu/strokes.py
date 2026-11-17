@@ -273,6 +273,7 @@ class GpuStrokePass:
         self._coverage_cache_gpu_bytes = 0
         self._coverage_cache_cpu_bytes = 0
         self._coverage_cache_hit = False
+        gc.collect()
 
     def _apply_coverage(self, gpu, texture, coverage_texture, transparent):
         if self._coverage_composite is None:
@@ -425,64 +426,61 @@ class GpuStrokePass:
         shader = self._shader
         upload_bytes = int(base.nbytes)
         dispatches = 0
-        try:
-            if fill_texture is not None:
-                if self._fill_composite_shader is None:
-                    self._fill_composite_shader = _create_fill_composite_shader(gpu)
-                self._fill_composite_shader.bind()
-                self._fill_composite_shader.image("target_img", texture)
-                self._fill_composite_shader.image("fill_img", fill_texture)
-                self._fill_composite_shader.uniform_int("image_size", (width, height))
-                self._fill_composite_shader.uniform_int(
-                    "fill_size", (fill_texture.width, fill_texture.height))
-                self._fill_composite_shader.uniform_int("subject_origin", layers.origin)
-                self._fill_composite_shader.uniform_int("subject_size", layers.size)
-                self._fill_composite_shader.uniform_int("transparent", int(layers.transparent))
-                gpu.compute.dispatch(self._fill_composite_shader,
-                                     (width + 7) // 8, (height + 7) // 8, 1)
-                dispatches += 1
-            shader.bind()
-            shader.image("target_img", texture)
-            batched = len(layers.strokes) >= self.batch_threshold
-            if batched:
-                count, uploaded = self._batch(gpu, layers, texture)
-                dispatches += count
-                upload_bytes += uploaded
-            for stroke in (() if batched else layers.strokes):
-                outline = np.asarray(stroke.outline, dtype=np.float32)
-                if len(outline) < 3 or stroke.opacity <= 0:
-                    continue
-                x0 = max(0, int(np.floor(outline[:, 0].min())))
-                y0 = max(0, int(np.floor(outline[:, 1].min())))
-                x1 = min(width, int(np.ceil(outline[:, 0].max())))
-                y1 = min(height, int(np.ceil(outline[:, 1].max())))
-                bw, bh = x1 - x0, y1 - y0
-                if bw <= 0 or bh <= 0:
-                    continue
-                initial_vertices = np.ascontiguousarray(outline)
-                storage = gpu.types.GPUStorageBuf(initial_vertices)
-                shader.storage_block("vertices", storage)
-                shader.uniform_int("vertex_count", len(outline))
-                shader.uniform_int("bbox_min", (x0, height - y1))
-                shader.uniform_int("bbox_size", (bw, bh))
-                shader.uniform_int("image_size", (width, height))
-                shader.uniform_float("opacity", float(max(0.0, min(1.0, stroke.opacity))))
-                shader.uniform_int("transparent", int(layers.transparent))
-                shader.uniform_float("ink_color", tuple(float(c) / 255.0 for c in INK))
-                gpu.compute.dispatch(shader, (bw + 7) // 8, (bh + 7) // 8, 1)
-                dispatches += 1
-                upload_bytes += int(outline.nbytes)
-                del storage, initial_vertices
-            if self._linearize_shader is None:
-                self._linearize_shader = _create_linearize_shader(gpu)
-            shader_linear = self._linearize_shader
-            shader_linear.bind()
-            shader_linear.image("target_img", texture)
-            shader_linear.uniform_int("image_size", (width, height))
-            gpu.compute.dispatch(shader_linear, (width + 7) // 8, (height + 7) // 8, 1)
+        if fill_texture is not None:
+            if self._fill_composite_shader is None:
+                self._fill_composite_shader = _create_fill_composite_shader(gpu)
+            self._fill_composite_shader.bind()
+            self._fill_composite_shader.image("target_img", texture)
+            self._fill_composite_shader.image("fill_img", fill_texture)
+            self._fill_composite_shader.uniform_int("image_size", (width, height))
+            self._fill_composite_shader.uniform_int(
+                "fill_size", (fill_texture.width, fill_texture.height))
+            self._fill_composite_shader.uniform_int("subject_origin", layers.origin)
+            self._fill_composite_shader.uniform_int("subject_size", layers.size)
+            self._fill_composite_shader.uniform_int("transparent", int(layers.transparent))
+            gpu.compute.dispatch(self._fill_composite_shader,
+                                 (width + 7) // 8, (height + 7) // 8, 1)
             dispatches += 1
-        finally:
-            gc.collect()
+        shader.bind()
+        shader.image("target_img", texture)
+        batched = len(layers.strokes) >= self.batch_threshold
+        if batched:
+            count, uploaded = self._batch(gpu, layers, texture)
+            dispatches += count
+            upload_bytes += uploaded
+        for stroke in (() if batched else layers.strokes):
+            outline = np.asarray(stroke.outline, dtype=np.float32)
+            if len(outline) < 3 or stroke.opacity <= 0:
+                continue
+            x0 = max(0, int(np.floor(outline[:, 0].min())))
+            y0 = max(0, int(np.floor(outline[:, 1].min())))
+            x1 = min(width, int(np.ceil(outline[:, 0].max())))
+            y1 = min(height, int(np.ceil(outline[:, 1].max())))
+            bw, bh = x1 - x0, y1 - y0
+            if bw <= 0 or bh <= 0:
+                continue
+            initial_vertices = np.ascontiguousarray(outline)
+            storage = gpu.types.GPUStorageBuf(initial_vertices)
+            shader.storage_block("vertices", storage)
+            shader.uniform_int("vertex_count", len(outline))
+            shader.uniform_int("bbox_min", (x0, height - y1))
+            shader.uniform_int("bbox_size", (bw, bh))
+            shader.uniform_int("image_size", (width, height))
+            shader.uniform_float("opacity", float(max(0.0, min(1.0, stroke.opacity))))
+            shader.uniform_int("transparent", int(layers.transparent))
+            shader.uniform_float("ink_color", tuple(float(c) / 255.0 for c in INK))
+            gpu.compute.dispatch(shader, (bw + 7) // 8, (bh + 7) // 8, 1)
+            dispatches += 1
+            upload_bytes += int(outline.nbytes)
+            del storage, initial_vertices
+        if self._linearize_shader is None:
+            self._linearize_shader = _create_linearize_shader(gpu)
+        shader_linear = self._linearize_shader
+        shader_linear.bind()
+        shader_linear.image("target_img", texture)
+        shader_linear.uniform_int("image_size", (width, height))
+        gpu.compute.dispatch(shader_linear, (width + 7) // 8, (height + 7) // 8, 1)
+        dispatches += 1
         self.last_metrics = {
             "dispatches": dispatches,
             "upload_bytes": upload_bytes,

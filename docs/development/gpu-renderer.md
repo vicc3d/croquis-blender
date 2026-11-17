@@ -1,17 +1,19 @@
-# Desenvolvimento do Croquis GPU
+# Desenvolvimento dos modos de processamento do Croquis
 
-Implementação experimental para Blender 5.3.0. O plano completo permanece em
-[croquis-gpu-renderer.md](../plans/croquis-gpu-renderer.md); os gates e limites
-abaixo distinguem o que já executa do que ainda precisa de validação.
+Implementação para Blender 5.3.0. O plano revisado está em
+[croquis-realtime-current-code-2026-11-16.md](../plans/croquis-realtime-current-code-2026-11-16.md);
+os gates e limites abaixo distinguem o que já executa do que ainda precisa de
+validação.
 
 ## Usar
 
-Instale o ZIP 0.7.5 pelo **Install from Disk**. Em **Render Properties → Render
-Engine**, escolha **Croquis GPU (experimental)**. Use os controles existentes
-de **Render Properties → Croquis**, ative a viewport **Rendered** ou renderize com **F12**.
-O botão de desenho CPU e as exportações PNG, SVG e PDF continuam disponíveis.
-O painel original completo, com seus controles e estilos próprios, está nessa
-mesma seção; veja a [validação de paridade do painel](render-settings-parity.md).
+Escolha **Croquis** no seletor nativo de renderizador em Render Properties.
+Os controles aparecem em **Scene Properties → Croquis** somente enquanto esse
+motor estiver ativo. **CPU** usa o renderer de referência; **CPU + GPU** usa o
+renderer híbrido atual; **GPU** está marcado como indisponível enquanto houver
+passes de desenho que ainda dependem de CPU. A viewport **Rendered**, F12,
+**Draw the view** e as exportações usam a escolha da cena. Veja a
+[localização do painel e a validação](render-settings-parity.md).
 
 Use 0.7.1 ou posterior para testar a viewport: 0.7.0 podia parar no primeiro
 passe quando não havia interação e também iniciava Croquis em Material Preview.
@@ -83,7 +85,11 @@ acelera estilos com sombras, hachuras ou superfícies ambíguas.
 fallbacks de sombras e do modo contraste. Os quatro buffers de tabela são
 reutilizados por capacidade e a textura por resolução; `close()` libera os
 recursos. O smoke compara a atualização dos buffers e a liberação, e a suíte
-GPU completa passa em Vulkan e OpenGL.
+GPU completa passa em Vulkan e OpenGL. Cada render mantém uma cópia CPU das
+tabelas anteriores para detectar conteúdo idêntico; quando as quatro tabelas
+se repetem, não reenvia bytes. Uma alteração localizada atualiza só os slots
+que mudaram. `face_table_upload_bytes` contabiliza o envio de capacidade real,
+incluindo padding, e `face_table_updates` conta as tabelas atualizadas.
 
 `gpu_material_ties_smoke` compara IDs GPU com a referência em cinco fixtures
 de superfícies coincidentes, quase coincidentes, origem distante, escala
@@ -92,12 +98,14 @@ ambíguos ainda acionam `cpu_reference_material_ids`, portanto P3 não está
 portado para GPU.
 
 Na viewport, há no máximo um render completo em andamento. Mudanças novas não
-cancelam o job a cada evento; quadros completos com até 300 ms de idade podem
-ser mostrados enquanto o estado mais recente é agendado, e resultados mais
-antigos são descartados. Nos smokes finais em uma cena pequena, Vulkan publicou
-10 quadros em 74 atualizações de câmera e OpenGL publicou 9 em 66 atualizações;
-todos mantiveram qualidade e resolução completas. Isso comprova o
-escalonamento, mas não o orçamento de 100 ms em cenas grandes.
+cancelam o job a cada evento. O callback avança estágios curtos dentro de um
+orçamento de 4 ms e mede o tempo total do callback; um estágio indivisível
+ainda pode exceder esse orçamento. Todo quadro completo da mesma modalidade
+(câmera enquadrada ou vista livre) é publicado mesmo se o estado já mudou, e o
+estado mais recente é agendado em seguida. Só se descarta um quadro que cruzaria
+entre esses dois domínios. `frame_age_ms` mede do início do job à publicação e
+`stale_frame_policy` identifica essa política. Esta mudança ainda requer smoke
+na viewport, incluindo movimento contínuo, para comprovar progresso e latência.
 
 Superfícies quase coincidentes com materiais diferentes usam a identificação
 de superfície da referência CPU, uma vez por geometria/câmera. Isso conserva

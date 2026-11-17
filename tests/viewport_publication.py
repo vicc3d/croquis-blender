@@ -70,7 +70,7 @@ def observe():
             return .05
         report['frames'].append({'phase': 'cold' if phase == 0 else 'strength_edit',
             'event_to_publication_ms': (now-phase_started)*1000,
-            'largest_step_ms': max(e._max_step_ms for e in completed),
+            'largest_callback_ms': max(e._max_callback_ms for e in completed),
             'region': [region.width, region.height], 'published_frames': count})
         print('CROQUIS_IDLE_FRAME=' + json.dumps(report['frames'][-1]), flush=True)
         if phase == 0:

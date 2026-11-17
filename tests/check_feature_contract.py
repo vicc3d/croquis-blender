@@ -10,6 +10,7 @@ import ast
 import json
 import os
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import bpy
@@ -131,8 +132,11 @@ def run_contract():
             check(actual.type == expected["type"],
                   f"{name} RNA type {actual.type} equals {expected['type']}")
             value = getattr(settings, name)
-            check(value == expected["default"],
-                  f"{name} default is {expected['default']!r}, got {value!r}")
+            expected_default = (props.default_processing_mode()
+                                if expected["default"] == "auto"
+                                else expected["default"])
+            check(value == expected_default,
+                  f"{name} default is {expected_default!r}, got {value!r}")
             if "min" in expected:
                 check(actual.hard_min == expected["min"],
                       f"{name} minimum is {expected['min']}, got {actual.hard_min}")
@@ -144,6 +148,7 @@ def run_contract():
                       f"{name} subtype is {expected['subtype']}, got {actual.subtype}")
 
         dynamic_enums = {
+            "processing_mode": [item[0] for item in props.PROCESSING_MODES],
             "preset": [item[0] for item in styles.enum_items(None, None)],
             "paper": [item[0] for item in props._papers_cached()],
         }
@@ -172,10 +177,53 @@ def run_contract():
                   f"{name} lives in Properties, got {panel.bl_space_type}")
             check(panel.bl_region_type == "WINDOW",
                   f"{name} uses the Properties window region")
-            check(getattr(panel, 'bl_context', '') == "render",
-                  f"{name} is in Render Properties, got {getattr(panel, 'bl_context', '')!r}")
+            check(getattr(panel, 'bl_context', '') == "scene",
+                  f"{name} is in Scene Properties, got {getattr(panel, 'bl_context', '')!r}")
             check(getattr(panel, 'bl_parent_id', '') == expected["parent"],
                   f"{name} parent is {expected['parent']!r}, got {getattr(panel, 'bl_parent_id', '')!r}")
+            croquis_context = SimpleNamespace(scene=SimpleNamespace(
+                render=SimpleNamespace(engine="CROQUIS_GPU")))
+            other_context = SimpleNamespace(scene=SimpleNamespace(
+                render=SimpleNamespace(engine="BLENDER_EEVEE")))
+            check(panel.poll(croquis_context), f"{name} is visible with Croquis active")
+            check(not panel.poll(other_context), f"{name} is hidden with another engine active")
+
+        pinned_scene = bpy.data.scenes.new("Croquis panel poll scene")
+        try:
+            pinned_context = SimpleNamespace(
+                scene=SimpleNamespace(render=SimpleNamespace(engine="BLENDER_EEVEE")),
+                space_data=SimpleNamespace(pin_id=pinned_scene))
+            pinned_scene.render.engine = "CROQUIS_GPU"
+            check(all(panel.poll(pinned_context) for panel in panel_classes.values()),
+                  "Scene Properties panels follow the scene pinned in the editor")
+            pinned_scene.render.engine = "BLENDER_EEVEE"
+            check(not any(panel.poll(pinned_context) for panel in panel_classes.values()),
+                  "a pinned scene with another engine hides Croquis panels")
+        finally:
+            bpy.data.scenes.remove(pinned_scene)
+
+        original_gpu_check = props.gpu_compute_available
+        try:
+            props.gpu_compute_available = lambda: False
+            cpu_default_scene = bpy.data.scenes.new("Croquis CPU default scene")
+            check(cpu_default_scene.croquis.processing_mode == "cpu",
+                  "new scenes default to CPU without compute and SSBO support")
+            bpy.data.scenes.remove(cpu_default_scene)
+            props.gpu_compute_available = lambda: True
+            hybrid_default_scene = bpy.data.scenes.new("Croquis hybrid default scene")
+            check(hybrid_default_scene.croquis.processing_mode == "cpu_gpu",
+                  "new scenes default to CPU + GPU when compute and SSBO are supported")
+            bpy.data.scenes.remove(hybrid_default_scene)
+        finally:
+            props.gpu_compute_available = original_gpu_check
+
+        legacy_scene = bpy.data.scenes.new("Croquis legacy mode scene")
+        try:
+            props._migrate_processing_mode(legacy_scene)
+            check(legacy_scene.croquis.processing_mode == "cpu_gpu",
+                  "legacy scenes without a saved mode migrate to CPU + GPU")
+        finally:
+            bpy.data.scenes.remove(legacy_scene)
 
         parsed_panels = _panel_ast_inventory()
         check('film_transparent' in parsed_panels['CROQUIS_PT_composition'].controls,
@@ -214,6 +262,47 @@ def run_contract():
 
         check([item[0] for item in ops.FORMATS] == CONTRACT["save_formats"],
               "save operator still offers original PNG/SVG/PDF formats")
+
+        from croquis_blender import rendering
+        from croquis_blender.rendering import ProcessingModeUnavailable, create_renderer
+        gpu_modules_before = {name for name in sys.modules
+                              if name.startswith("croquis_blender.rendering.gpu")}
+        cpu_renderer = create_renderer("cpu")
+        check(cpu_renderer.backend == "cpu", "CPU mode selects the CPU renderer")
+        cpu_renderer.close()
+        original_mode, original_preset = settings.processing_mode, settings.preset
+        settings.processing_mode = "cpu"
+        check(settings.preset == original_preset,
+              "changing processing mode does not change the artistic preset")
+        settings.processing_mode = original_mode
+        gpu_modules_after = {name for name in sys.modules
+                             if name.startswith("croquis_blender.rendering.gpu")}
+        check(gpu_modules_after == gpu_modules_before,
+              "CPU mode does not import or initialize the Croquis GPU pipeline")
+        try:
+            create_renderer("gpu")
+        except ProcessingModeUnavailable:
+            gpu_only_unavailable = True
+        else:
+            gpu_only_unavailable = False
+        check(gpu_only_unavailable,
+              "GPU-only mode is unavailable until every drawing pass is supported")
+        original_gpu_capability_check = rendering.gpu_compute_available
+        try:
+            rendering.gpu_compute_available = lambda: False
+            try:
+                create_renderer("cpu_gpu")
+            except ProcessingModeUnavailable:
+                hybrid_unavailable = True
+            else:
+                hybrid_unavailable = False
+            check(hybrid_unavailable,
+                  "CPU + GPU reports missing compute support instead of falling back")
+        finally:
+            rendering.gpu_compute_available = original_gpu_capability_check
+        check({name for name in sys.modules
+               if name.startswith("croquis_blender.rendering.gpu")} == gpu_modules_before,
+              "unavailable modes do not initialize Croquis GPU pass resources")
         save_class = registered_operators.get("croquis.save")
         if save_class is not None:
             fmt_prop = bpy.ops.croquis.save.get_rna_type().properties.get('format')

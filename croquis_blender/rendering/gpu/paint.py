@@ -110,8 +110,19 @@ void main() {
         float turn = layers[d + 3];
         float strength = layers[d + 4];
         float skip = layers[d + 5];
-        ivec2 lower = ivec2(layers[d + 9], layers[d + 10]);
-        ivec2 upper = ivec2(layers[d + 11] - 1.0, layers[d + 12] - 1.0);
+        ivec2 lower, upper;
+        if (dynamic_layer_bounds != 0) {
+            int bi = li * 4;
+            ivec2 minimum = ivec2(layer_bounds[bi], layer_bounds[bi + 1]);
+            ivec2 maximum = ivec2(layer_bounds[bi + 2], layer_bounds[bi + 3]);
+            if (maximum.x < minimum.x || maximum.y < minimum.y) continue;
+            int margin = blur_radius_value + 2;
+            lower = max(minimum - ivec2(margin), ivec2(0));
+            upper = min(maximum + ivec2(margin), ivec2(width - 1, height - 1));
+        } else {
+            lower = ivec2(layers[d + 9], layers[d + 10]);
+            upper = ivec2(layers[d + 11] - 1.0, layers[d + 12] - 1.0);
+        }
         if (x < lower.x || y < lower.y || x > upper.x || y > upper.y) continue;
         float rough = roughness[i];
         float soft = box_mask(type, marker, ivec2(x, y), blur_radius_value,
@@ -183,8 +194,19 @@ int src_index(ivec2 p) {
 float source_mask(ivec2 p) {
     int i = src_index(p);
     if (i < 0) return 0.0;
-    int v = int(values[i]), c = int(colours[i]);
-    float t = tones[i];
+    int v, c;
+    float t;
+    if (resident_maps != 0) {
+        ivec2 texel = ivec2(p.x - dx, height - 1 - (p.y - dy));
+        vec4 maps = texelFetch(resident_face_maps, texel, 0);
+        v = int(maps.x);
+        c = int(maps.z);
+        t = maps.w;
+    } else {
+        v = int(values[i]);
+        c = int(colours[i]);
+        t = tones[i];
+    }
     if (mask_type == 1) return (c == marker_id && v == 0) ? 1.0 : 0.0;
     if (mask_type == 2) return (c == marker_id && v != 0) ? 1.0 : 0.0;
     bool eligible = t >= 0.0 && (colour_mode != 0 || c < 0);
@@ -309,19 +331,64 @@ def _shader(gpu):
                                  "streaks", "fade_values", "layers", "output_values")):
         access = {"READ", "WRITE"} if name == "output_values" else {"READ"}
         info.storage_buf(slot, "float", f"{name}[]", qualifiers=access)
+    info.storage_buf(10, "int", "layer_bounds[]", qualifiers={"READ"})
     for typ, name in (("INT", "width"), ("INT", "height"), ("INT", "dx"),
                       ("INT", "dy"), ("INT", "plane_count"),
                       ("INT", "layer_count"),
                       ("INT", "colour_mode"), ("INT", "has_fade"),
                       ("INT", "ink_mode"), ("INT", "ink_texture"),
                       ("INT", "blur_radius_value"), ("INT", "ink_radius"),
-                      ("INT", "resident_maps")):
+                      ("INT", "resident_maps"), ("INT", "dynamic_layer_bounds")):
         info.push_constant(typ, name)
     for name in ("ink_strength", "spacing_hi", "spacing_lo",
                  "overlap_hi", "overlap_lo"):
         info.push_constant("FLOAT", name)
     info.push_constant("VEC3", "ink_tint")
     info.compute_source(_COMPUTE_SOURCE)
+    return gpu.shader.create_from_info(info)
+
+
+def _resident_bounds_shader(gpu):
+    info = gpu.types.GPUShaderCreateInfo()
+    info.local_group_size(8, 8, 1)
+    info.sampler(0, "FLOAT_2D", "resident_face_maps")
+    info.storage_buf(0, "int", "layer_specs[]", qualifiers={"READ"})
+    info.storage_buf(1, "int", "layer_bounds[]", qualifiers={"READ", "WRITE"})
+    for name in ("width", "height", "dx", "dy", "colour_mode", "layer_count"):
+        info.push_constant("INT", name)
+    info.compute_source(r"""
+        bool layer_matches(int type, int marker, ivec2 p) {
+            ivec2 source = p - ivec2(dx, dy);
+            if (source.x < 0 || source.x >= width
+                    || source.y < 0 || source.y >= height) return false;
+            ivec2 texel = ivec2(source.x, height - 1 - source.y);
+            vec4 maps = texelFetch(resident_face_maps, texel, 0);
+            int value = int(maps.x);
+            int colour = int(maps.z);
+            float tone = maps.w;
+            if (type == 1) return colour == marker && value == 0;
+            if (type == 2) return colour == marker && value != 0;
+            bool eligible = tone >= 0.0 && (colour_mode != 0 || colour < 0);
+            if (type == 3) return eligible && tone < 0.68;
+            if (type == 4) return eligible && tone < 0.42;
+            if (type == 5) return value == 1 || value == 2;
+            if (type == 6) return value == 2;
+            if (type == 7) return value == 3;
+            return false;
+        }
+        void main() {
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+            int layer = int(gl_GlobalInvocationID.z);
+            if (p.x >= width || p.y >= height || layer >= layer_count) return;
+            int spec = layer * 2;
+            if (!layer_matches(layer_specs[spec], layer_specs[spec + 1], p)) return;
+            int base = layer * 4;
+            atomicMin(layer_bounds[base], p.x);
+            atomicMin(layer_bounds[base + 1], p.y);
+            atomicMax(layer_bounds[base + 2], p.x);
+            atomicMax(layer_bounds[base + 3], p.y);
+        }
+    """)
     return gpu.shader.create_from_info(info)
 
 
@@ -340,12 +407,13 @@ def _display_shader(gpu):
 def _wash_shaders(gpu):
     preblur = gpu.types.GPUShaderCreateInfo()
     preblur.local_group_size(8, 8, 1)
+    preblur.sampler(0, "FLOAT_2D", "resident_face_maps")
     for slot, name in enumerate(("values", "colours", "tones",
                                  "horizontal_small", "horizontal_large")):
         access = {"READ", "WRITE"} if name.startswith("horizontal_") else {"READ"}
         preblur.storage_buf(slot, "float", f"{name}[]", qualifiers=access)
     for name in ("width", "height", "dx", "dy", "marker_id", "mask_type",
-                 "colour_mode", "blur_radius"):
+                 "colour_mode", "blur_radius", "resident_maps"):
         preblur.push_constant("INT", name)
     preblur.compute_source(_WASH_PREBLUR_SOURCE)
 
@@ -471,6 +539,39 @@ def _layers(values, colour, tone, style, scale, dx, dy):
     return np.asarray(rows, dtype=np.float64)
 
 
+def _resident_layers(style, scale, dx, dy, width, height, has_colour, has_tone):
+    """Create ordered layer parameters; the GPU finds each layer's bounds."""
+    from ...core import marker as mk
+    from ...core.palette import MARKERS
+
+    mode = mk.colour_mode(style)
+    rows = []
+    specs = []
+
+    def add(typ, marker_id, seed, turn, strength, skip, tint):
+        rows.append((typ, marker_id, seed, turn, strength, skip,
+                     tint[0] / 255.0, tint[1] / 255.0, tint[2] / 255.0,
+                     0.0, 0.0, float(width), float(height)))
+        specs.append((typ, marker_id))
+
+    if has_colour and mode == "colour":
+        for marker_id, tint in enumerate(MARKERS):
+            add(1, marker_id, 101 + marker_id, -0.05, 0.6, 0.4, tint)
+            add(2, marker_id, 131 + marker_id, -0.05, 0.85, 0.0, tint)
+    if has_tone and mode in ("colour", "greys"):
+        add(3, 0, 71, 0.03, 0.62 * style.strength, 0.0, mk.LIGHT_GREY)
+        add(4, 0, 73, -0.08, 0.7 * style.strength, 0.0, mk.DARK_GREY)
+        add(4, 0, 79, 0.1, 0.55 * style.strength, 0.0, mk.DARK_GREY)
+    passes = ((5, 21, 0.0, mk.LIGHT_GREY),
+              (6, 37, 0.12, mk.DARK_GREY),
+              (7, 53, 0.06, mk.SHADOW_GREY),
+              (7, 59, -0.1, mk.SHADOW_GREY))
+    for typ, seed, turn, tint in passes:
+        add(typ, 0, seed, turn, 0.62 * style.strength, 0.0, tint)
+    return (np.asarray(rows, dtype=np.float64).reshape(-1, 13),
+            np.asarray(specs, dtype=np.int32).reshape(-1, 2))
+
+
 def _wash_layers(values, colour, tone, style, scale, dx, dy):
     """Return active washes in the exact order used by ``watercolour.paint``."""
     from ...core.marker import colour_mode, DARK_TONE, MID_TONE
@@ -524,6 +625,34 @@ def _wash_layers(values, colour, tone, style, scale, dx, dy):
     return items
 
 
+def _resident_wash_layers(style, has_colour, has_tone):
+    """Return the fixed superset of washes for resident watercolor maps.
+
+    The legacy path omits a wash after checking a full CPU pixel mask. The
+    resident path cannot make that decision without reading the maps back, so
+    it dispatches every layer that the style and available face tables could
+    produce. An empty GPU mask composes the identity factor; the final layer
+    still applies fade exactly once.
+    """
+    from ...core.marker import colour_mode
+    from ...core.palette import MARKERS
+    from ...core.watercolour import SHADE_WASH, SHADOW_WASH, TONE_WASH
+
+    mode = colour_mode(style)
+    layers = []
+    if has_colour and mode == "colour":
+        for marker_id, tint in enumerate(MARKERS):
+            layers.append((1, marker_id, 300 + marker_id,
+                           0.45 * style.strength, tuple(tint)))
+            layers.append((2, marker_id, 340 + marker_id,
+                           0.8 * style.strength, tuple(tint)))
+    if has_tone and mode in ("colour", "greys"):
+        layers.append((3, 0, 411, 0.75 * style.strength, TONE_WASH))
+    layers.append((6, 0, 401, 0.6 * style.strength, SHADE_WASH))
+    layers.append((7, 0, 409, 0.75 * style.strength, SHADOW_WASH))
+    return layers
+
+
 class GpuPaintPass:
     """Context-owned GPU fill pass. Keep one instance per renderer session.
 
@@ -535,6 +664,7 @@ class GpuPaintPass:
 
     def __init__(self):
         self._compute = None
+        self._bounds_compute = None
         self._display = None
         self._wash_preblur = None
         self._wash_mask = None
@@ -588,6 +718,7 @@ class GpuPaintPass:
         self._noise_cache_bytes = 0
         self._noise_stats = {"hits": 0, "misses": 0, "upload_bytes": 0}
         self._compute = self._display = None
+        self._bounds_compute = None
         self._wash_preblur = self._wash_mask = self._wash_inner = self._wash_apply = None
         self._size = None
         gc.collect()
@@ -607,7 +738,9 @@ class GpuPaintPass:
             {"position": ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0))})
 
     def _render_watercolour(self, gpu, values, colour, tone, style, scale,
-                            fade, width, height, dx, dy, started):
+                            fade, width, height, dx, dy, started,
+                            resident_maps=None, resident_colour_available=None,
+                            resident_tone_available=None):
         from ...core.marker import _noise, colour_mode
 
         if self._wash_mask is None:
@@ -617,18 +750,34 @@ class GpuPaintPass:
             self._display = _display_shader(gpu)
         self._ensure_output(gpu, width, height)
         count = width * height
-        col = colour if colour is not None else np.full((height, width), -1, dtype=np.float32)
-        ton = tone if tone is not None else np.full((height, width), -1.0, dtype=np.float32)
+        resident_maps_used = resident_maps is not None
+        if resident_maps_used and (int(resident_maps.width), int(resident_maps.height)) != (width, height):
+            raise ValueError("resident watercolor maps must match the paint resolution")
+        col = (np.asarray(colour, dtype=np.float32) if colour is not None else
+               np.empty(0, dtype=np.float32) if resident_maps_used else
+               np.full((height, width), -1, dtype=np.float32))
+        ton = (np.asarray(tone, dtype=np.float32) if tone is not None else
+               np.empty(0, dtype=np.float32) if resident_maps_used else
+               np.full((height, width), -1.0, dtype=np.float32))
         fade_arr = fade
-        wash_layers = _wash_layers(values, col, ton, style, scale, dx, dy)
+        if resident_maps_used:
+            has_colour = (colour is not None if resident_colour_available is None
+                          else bool(resident_colour_available))
+            has_tone = (tone is not None if resident_tone_available is None
+                        else bool(resident_tone_available))
+            wash_layers = _resident_wash_layers(style, has_colour, has_tone)
+        else:
+            wash_layers = _wash_layers(values, col, ton, style, scale, dx, dy)
         values_buf = _buffer(gpu, values)
         colours_buf = _buffer(gpu, col)
         tones_buf = _buffer(gpu, ton)
-        mask_buf = _buffer(gpu, np.zeros(count, dtype=np.float32))
-        horizontal_small_buf = _buffer(gpu, np.zeros(count, dtype=np.float32))
-        horizontal_large_buf = _buffer(gpu, np.zeros(count, dtype=np.float32))
-        inner_horizontal_buf = _buffer(gpu, np.zeros(count, dtype=np.float32))
-        output_buf = _buffer(gpu, np.zeros(count * 4, dtype=np.float32))
+        # Each compute pass writes every in-range element before a later pass
+        # reads it, so clearless initialization preserves the result.
+        mask_buf = _buffer(gpu, np.empty(count, dtype=np.float32))
+        horizontal_small_buf = _buffer(gpu, np.empty(count, dtype=np.float32))
+        horizontal_large_buf = _buffer(gpu, np.empty(count, dtype=np.float32))
+        inner_horizontal_buf = _buffer(gpu, np.empty(count, dtype=np.float32))
+        output_buf = _buffer(gpu, np.empty(count * 4, dtype=np.float32))
         fade_buf = _buffer(gpu, fade_arr if fade_arr is not None
                            else np.ones(1, dtype=np.float32))
         self._resources = [values_buf, colours_buf, tones_buf, mask_buf,
@@ -648,6 +797,11 @@ class GpuPaintPass:
                               ("horizontal_small", horizontal_small_buf),
                               ("horizontal_large", horizontal_large_buf)):
                 preblur.storage_block(name, buf)
+            if self._empty_face_maps is None:
+                self._empty_face_maps = gpu.types.GPUTexture((1, 1), format="RGBA32F")
+            preblur.uniform_sampler("resident_face_maps",
+                                    resident_maps if resident_maps_used
+                                    else self._empty_face_maps)
             preblur.uniform_int("width", width)
             preblur.uniform_int("height", height)
             preblur.uniform_int("dx", dx)
@@ -656,6 +810,7 @@ class GpuPaintPass:
             preblur.uniform_int("mask_type", typ)
             preblur.uniform_int("colour_mode", 0 if colour_mode(style) == "colour" else 1)
             preblur.uniform_int("blur_radius", max(1, int(round(7.0 * scale))))
+            preblur.uniform_int("resident_maps", 1 if resident_maps_used else 0)
             preblur.bind()
             gpu.compute.dispatch(preblur, gx, gy, 1)
 
@@ -723,19 +878,33 @@ class GpuPaintPass:
             "backend": str(gpu.platform.backend_type_get()).lower(),
             "cpu_fallback": False,
             "medium": "watercolour",
+            "resident_maps_used": resident_maps_used,
+            "pixel_map_upload_bytes": int(
+                0 if resident_maps_used else values.nbytes + col.nbytes + ton.nbytes),
+            "resident_map_binding_bytes": int(16 if resident_maps_used else 0),
+            "resident_map_readback_bytes": 0,
+            "wash_layer_schedule": ("resident_superset_no_pixel_scan"
+                                     if resident_maps_used else "cpu_nonempty_masks"),
             "passes": {"wash_blur_horizontal": "gpu_compute",
                        "watercolour_mask": "gpu_compute",
                        "inner_blur_horizontal": "gpu_compute",
                        "wash_composition": "gpu_compute",
                        "factor_texture": "gpu_raster"},
-            "upload_bytes": int(values.nbytes + col.nbytes + ton.nbytes +
+            "upload_bytes": int((0 if resident_maps_used else
+                                values.nbytes + col.nbytes + ton.nbytes) +
+                                8 * count * np.dtype(np.float32).itemsize +
                                 (0 if fade_arr is None else fade_arr.nbytes) +
                                 self._noise_stats["upload_bytes"]),
+            "buffer_initialization_upload_bytes": int(
+                8 * count * np.dtype(np.float32).itemsize),
+            "cpu_zero_init_bytes_avoided": int(
+                8 * count * np.dtype(np.float32).itemsize),
             "noise_cache_hits": int(self._noise_stats["hits"]),
             "noise_cache_misses": int(self._noise_stats["misses"]),
             "noise_cache_bytes": int(self._noise_cache_bytes),
             "readback_bytes": 0,
             "wash_layers": len(wash_layers),
+            "wash_layers_may_be_empty": resident_maps_used,
             "total_ms": (time.perf_counter() - started) * 1000.0,
             "resolution": (width, height),
         }
@@ -743,7 +912,8 @@ class GpuPaintPass:
 
     def render(self, values, plane=None, angles=None, jitter=None, colour=None,
                tone=None, style=None, scale=1.0, fade=None, medium=None,
-               resident_maps=None):
+               resident_maps=None, resident_colour_available=None,
+               resident_tone_available=None):
         """Paint fill maps with compute and return a resident texture.
 
         ``medium`` selects marker, watercolour, or ink; contrast mode always
@@ -765,15 +935,27 @@ class GpuPaintPass:
         started = time.perf_counter()
         self._noise_stats = {"hits": 0, "misses": 0, "upload_bytes": 0}
         ensure_context()
-        values = np.asarray(values)
-        if values.ndim != 2:
-            raise ValueError("values must be a 2D pixel map")
-        height, width = map(int, values.shape)
+        deferred_cpu_maps = values is None
+        if deferred_cpu_maps:
+            if resident_maps is None:
+                raise ValueError("values may be omitted only with resident face maps")
+            width, height = int(resident_maps.width), int(resident_maps.height)
+        else:
+            values = np.asarray(values)
+            if values.ndim != 2:
+                raise ValueError("values must be a 2D pixel map")
+            height, width = map(int, values.shape)
         if width < 1 or height < 1:
             raise ValueError("paint maps must have non-zero dimensions")
+        has_colour = (colour is not None if resident_colour_available is None
+                      else bool(resident_colour_available))
+        has_tone = (tone is not None if resident_tone_available is None
+                    else bool(resident_tone_available))
 
         def image(value, default, dtype=np.float32):
             if value is None:
+                if deferred_cpu_maps and resident_maps is not None:
+                    return np.empty(0, dtype=dtype)
                 return np.full((height, width), default, dtype=dtype)
             arr = np.asarray(value, dtype=dtype)
             if arr.shape != (height, width):
@@ -792,13 +974,16 @@ class GpuPaintPass:
         if not np.isfinite(float(scale)) or scale <= 0:
             raise ValueError("scale must be a positive finite number")
         is_ink = medium == "ink" or colour_mode(style) == "contrast"
-        if resident_maps is not None and (medium != "marker" or is_ink):
-            raise ValueError("resident face maps currently support marker fills only")
+        if resident_maps is not None and medium not in ("marker", "watercolour"):
+            raise ValueError("resident face maps currently support marker, watercolor and contrast ink fills")
         if medium == "watercolour" and not is_ink:
             dx = int(round(style.offset * scale * 0.8))
             dy = int(round(style.offset * scale * 0.6))
             return self._render_watercolour(gpu, values, colour, tone, style, scale,
-                                            fade_arr, width, height, dx, dy, started)
+                                            fade_arr, width, height, dx, dy, started,
+                                            resident_maps=resident_maps,
+                                            resident_colour_available=has_colour,
+                                            resident_tone_available=has_tone)
         dx = int(round(style.offset * scale * 0.8)) if not is_ink else 0
         dy = int(round(style.offset * scale * 0.6)) if not is_ink else 0
         if is_ink:
@@ -811,7 +996,13 @@ class GpuPaintPass:
             rough = (self._noise_buffer(gpu, (height, width), 1.6 * scale, 71)
                      if style.ink_texture else None)
         else:
-            layers = _layers(values, colour, tone, style, scale, dx, dy)
+            if resident_maps is not None:
+                layers, layer_specs = _resident_layers(
+                    style, scale, dx, dy, width, height,
+                    has_colour, has_tone)
+            else:
+                layers = _layers(values, colour, tone, style, scale, dx, dy)
+                layer_specs = None
             rough = self._noise_buffer(gpu, (height, width), 18.0 * scale, 11)
         base_angles = angles + jitter[:len(angles)] if len(jitter) else angles
         sin_base = np.sin(base_angles)
@@ -859,16 +1050,65 @@ class GpuPaintPass:
         if self._compute is None:
             self._compute = _shader(gpu)
             self._display = _display_shader(gpu)
+        # Keep current resources alive through their dispatches, but release
+        # the previous frame before retaining this frame's bounds buffers.
+        self._resources.clear()
+        if resident_maps is not None and not is_ink:
+            if self._bounds_compute is None:
+                self._bounds_compute = _resident_bounds_shader(gpu)
+            if len(layer_specs):
+                specs_initial = gpu.types.Buffer(
+                    "INT", [layer_specs.size], layer_specs.reshape(-1))
+                specs_buffer = gpu.types.GPUStorageBuf(specs_initial)
+                bounds_initial_data = np.empty(len(layer_specs) * 4, dtype=np.int32)
+                bounds_initial_data.reshape(-1, 4)[:] = (
+                    np.iinfo(np.int32).max, np.iinfo(np.int32).max, -1, -1)
+                bounds_initial = gpu.types.Buffer(
+                    "INT", [bounds_initial_data.size], bounds_initial_data)
+                layer_bounds_buffer = gpu.types.GPUStorageBuf(bounds_initial)
+                bounds_shader = self._bounds_compute
+                bounds_shader.bind()
+                bounds_shader.uniform_sampler("resident_face_maps", resident_maps)
+                bounds_shader.storage_block("layer_specs", specs_buffer)
+                bounds_shader.storage_block("layer_bounds", layer_bounds_buffer)
+                bounds_shader.uniform_int("width", width)
+                bounds_shader.uniform_int("height", height)
+                bounds_shader.uniform_int("dx", dx)
+                bounds_shader.uniform_int("dy", dy)
+                bounds_shader.uniform_int(
+                    "colour_mode", 0 if colour_mode(style) == "colour" else 1)
+                bounds_shader.uniform_int("layer_count", len(layer_specs))
+                gpu.compute.dispatch(bounds_shader, (width + 7) // 8,
+                                     (height + 7) // 8, len(layer_specs))
+                self._resources.extend((specs_initial, specs_buffer,
+                                        bounds_initial, layer_bounds_buffer))
+                layer_bounds_upload_bytes = int(layer_specs.nbytes
+                                                + bounds_initial_data.nbytes)
+                layer_bounds_dispatches = 1
+            else:
+                empty_bounds = gpu.types.Buffer("INT", [4], np.zeros(4, dtype=np.int32))
+                layer_bounds_buffer = gpu.types.GPUStorageBuf(empty_bounds)
+                self._resources.extend((empty_bounds, layer_bounds_buffer))
+                layer_bounds_upload_bytes = 16
+                layer_bounds_dispatches = 0
+            dynamic_layer_bounds = 1
+        else:
+            empty_bounds = gpu.types.Buffer("INT", [4], np.zeros(4, dtype=np.int32))
+            layer_bounds_buffer = gpu.types.GPUStorageBuf(empty_bounds)
+            self._resources.extend((empty_bounds, layer_bounds_buffer))
+            layer_bounds_upload_bytes = 16
+            layer_bounds_dispatches = 0
+            dynamic_layer_bounds = 0
         self._ensure_output(gpu, width, height)
 
+        output_values = np.empty(width * height * 4, dtype=np.float32)
         arrays = (values, plane, colour, tone, angle_trig, rough, streak,
                   fade_arr if fade_arr is not None else np.ones(1, dtype=np.float32),
-                  layers, np.zeros(width * height * 4, dtype=np.float32))
+                  layers, output_values)
         names = ("values", "planes", "colours", "tones", "angle_trig",
                  "roughness", "streaks", "fade_values",
                  "layers", "output_values")
         # Keep all context resources alive until the next render/close.
-        self._resources.clear()
         buffers = []
         upload_bytes = 0
         resident_map_names = {"values", "planes", "colours", "tones"}
@@ -888,11 +1128,17 @@ class GpuPaintPass:
             if (name not in ("output_values", "roughness", "streaks")
                     and not (resident_maps is not None and name in resident_map_names)):
                 upload_bytes += np.asarray(arr).nbytes
-        upload_bytes += fallback_bytes + self._noise_stats["upload_bytes"]
+        # The display shader reads every output element only after compute has
+        # written it. Count the backing-buffer upload separately from inputs.
+        buffer_initialization_upload_bytes = int(output_values.nbytes)
+        upload_bytes += (fallback_bytes + self._noise_stats["upload_bytes"]
+                         + buffer_initialization_upload_bytes
+                         + layer_bounds_upload_bytes)
 
         shader = self._compute
         for name, buf in zip(names, buffers):
             shader.storage_block(name, buf)
+        shader.storage_block("layer_bounds", layer_bounds_buffer)
         if self._empty_face_maps is None:
             self._empty_face_maps = gpu.types.GPUTexture((1, 1), format="RGBA32F")
         if resident_maps is not None:
@@ -912,6 +1158,7 @@ class GpuPaintPass:
         shader.uniform_int("ink_mode", 1 if is_ink else 0)
         shader.uniform_int("ink_texture", 1 if is_ink and style.ink_texture else 0)
         shader.uniform_int("resident_maps", 1 if resident_maps is not None else 0)
+        shader.uniform_int("dynamic_layer_bounds", dynamic_layer_bounds)
         shader.uniform_int("blur_radius_value", max(1, int(round(3.0 * scale))))
         shader.uniform_int("ink_radius", max(1, int(round(6.0 * scale))))
         shader.uniform_float("spacing_hi", float(spacing_hi[0]))
@@ -954,11 +1201,16 @@ class GpuPaintPass:
             "passes": {("ink_fill" if is_ink else "marker_fill"): "gpu_compute",
                        "factor_texture": "gpu_raster"},
             "upload_bytes": int(upload_bytes),
+            "buffer_initialization_upload_bytes": buffer_initialization_upload_bytes,
+            "cpu_zero_init_bytes_avoided": int(output_values.nbytes),
             "map_upload_bytes": int(sum(np.asarray(arr).nbytes for name, arr in zip(names, arrays)
                                          if name in resident_map_names)
                                      if resident_maps is None else 0),
             "resident_map_binding_bytes": int(16 if resident_maps is not None else 0),
             "resident_map_readback_bytes": 0,
+            "resident_layer_bounds_dispatches": int(layer_bounds_dispatches),
+            "resident_layer_bounds_upload_bytes": int(layer_bounds_upload_bytes),
+            "resident_layer_bounds_readback_bytes": 0,
             "noise_cache_hits": int(self._noise_stats["hits"]),
             "noise_cache_misses": int(self._noise_stats["misses"]),
             "noise_cache_bytes": int(self._noise_cache_bytes),

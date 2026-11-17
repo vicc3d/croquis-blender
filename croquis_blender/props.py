@@ -9,6 +9,8 @@ from bpy.props import (BoolProperty, EnumProperty, IntProperty,
 
 from . import styles
 from .core import presets as ps
+from .rendering import (PROCESSING_CPU, PROCESSING_CPU_GPU,
+                        PROCESSING_GPU, gpu_compute_available)
 
 TECHNIQUES = [("marker", "Marker", "Strokes of alcohol marker"),
               ("watercolour", "Watercolour", "Washes of watercolour"),
@@ -21,6 +23,14 @@ MATERIALS = [("colour", "Colour", "Each material in the nearest marker"),
              ("none", "None", "No material colour")]
 SIZES = [("1600", "S", "1600 pixels wide"), ("2400", "M", "2400 pixels wide"),
          ("3600", "L", "3600 pixels wide"), ("0", "Custom", "A width of your own")]
+PROCESSING_MODES = [
+    (PROCESSING_CPU, "CPU", "Calculate every Croquis drawing pass on the CPU"),
+    (PROCESSING_GPU, "GPU", "GPU-only drawing is not implemented yet"),
+    (PROCESSING_CPU_GPU, "CPU + GPU", "Use the current hybrid renderer when GPU compute is available"),
+]
+_PROCESSING_MODE_VALUES = {mode: index for index, (mode, _name, _description)
+                           in enumerate(PROCESSING_MODES)}
+_PROCESSING_MODE_IDS = {value for value in _PROCESSING_MODE_VALUES.values()}
 
 _applying = False
 
@@ -92,7 +102,77 @@ def _i(name, key, desc="", subtype="NONE"):
                        description=desc, subtype=subtype, update=_on_choice)
 
 
+def default_processing_mode() -> str:
+    """Prefer the current hybrid path only when compute and SSBO are present."""
+    return PROCESSING_CPU_GPU if gpu_compute_available() else PROCESSING_CPU
+
+
+def _get_processing_mode(self) -> int:
+    stored = self.get("_processing_mode")
+    if stored is not None:
+        stored = int(stored)
+        if stored in _PROCESSING_MODE_IDS:
+            return stored
+    default = _PROCESSING_MODE_VALUES[default_processing_mode()]
+    owner = getattr(self, "id_data", None)
+    # Blender calls RNA property getters on evaluated Scene copies during a
+    # viewport draw. Those datablocks are read-only; keep the computed default
+    # for this read and only persist it on a local, original scene.
+    if (owner is not None and not getattr(owner, "is_evaluated", False)
+            and getattr(owner, "library", None) is None):
+        try:
+            self["_processing_mode"] = default
+        except (AttributeError, ReferenceError):
+            # Some Blender draw/registration contexts restrict writes even on
+            # an original Scene. Keep the safe default for this read; the
+            # save_pre and load_post handlers persist it in writable context.
+            pass
+    return default
+
+
+def _set_processing_mode(self, value: int) -> None:
+    self["_processing_mode"] = int(value)
+
+
+def _migrate_processing_mode(scene) -> None:
+    """Files without a saved mode retain the renderer's former hybrid path."""
+    settings = getattr(scene, "croquis", None)
+    if settings is not None and settings.get("_processing_mode") is None:
+        settings.processing_mode = PROCESSING_CPU_GPU
+
+
+@bpy.app.handlers.persistent
+def _migrate_loaded_processing_modes(_dummy=None) -> None:
+    for scene in bpy.data.scenes:
+        _migrate_processing_mode(scene)
+
+
+@bpy.app.handlers.persistent
+def _store_default_processing_modes(_dummy=None) -> None:
+    """Persist auto-selected defaults so later loads do not re-detect them."""
+    for scene in bpy.data.scenes:
+        settings = getattr(scene, "croquis", None)
+        if settings is not None and settings.get("_processing_mode") is None:
+            settings.processing_mode = _PROCESSING_MODE_VALUES[default_processing_mode()]
+
+
+def _migrate_current_file_after_registration():
+    """Retry current-file migration after Blender's restricted register phase."""
+    try:
+        filepath = bpy.data.filepath
+    except (AttributeError, ReferenceError):
+        return 0.1
+    if filepath:
+        _migrate_loaded_processing_modes()
+    return None
+
+
 class CroquisSettings(bpy.types.PropertyGroup):
+    # This property is deliberately independent of artistic style settings.
+    # Its default also migrates existing .blend files to the prior hybrid path.
+    processing_mode: EnumProperty(name="Processing", items=PROCESSING_MODES,
+                                  get=_get_processing_mode,
+                                  set=_set_processing_mode)
     preset: EnumProperty(name="Style", items=styles.enum_items,
                          default=styles.BUILT_IN.index(ps.DEFAULTS["preset"]),
                          update=_on_style)
@@ -158,6 +238,19 @@ def settings_dict(s) -> dict:
     return _as_dict(s)
 
 
+def scene_for_context(context, name: str = ""):
+    """Resolve an explicit or Properties-editor-pinned scene first."""
+    if name:
+        scene = bpy.data.scenes.get(name)
+        if scene is not None:
+            return scene
+    space = getattr(context, "space_data", None)
+    pinned = getattr(space, "pin_id", None)
+    if isinstance(pinned, bpy.types.Scene):
+        return pinned
+    return getattr(context, "scene", None)
+
+
 classes = (CroquisSettings,)
 
 
@@ -165,9 +258,28 @@ def register() -> None:
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.croquis = PointerProperty(type=CroquisSettings)
+    if _migrate_loaded_processing_modes not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_migrate_loaded_processing_modes)
+    if _store_default_processing_modes not in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.append(_store_default_processing_modes)
+    try:
+        filepath = bpy.data.filepath
+    except (AttributeError, ReferenceError):
+        if not bpy.app.timers.is_registered(_migrate_current_file_after_registration):
+            bpy.app.timers.register(_migrate_current_file_after_registration,
+                                    first_interval=0.1)
+    else:
+        if filepath:
+            _migrate_loaded_processing_modes()
 
 
 def unregister() -> None:
+    if bpy.app.timers.is_registered(_migrate_current_file_after_registration):
+        bpy.app.timers.unregister(_migrate_current_file_after_registration)
+    if _migrate_loaded_processing_modes in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_migrate_loaded_processing_modes)
+    if _store_default_processing_modes in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(_store_default_processing_modes)
     del bpy.types.Scene.croquis
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

@@ -109,6 +109,24 @@ class Camera:
         self.target = _V(self._eye + self._fwd * max(d, 1e-3))
 
 
+def _world_fallback_instance(triangles, triangle_offset):
+    """Represent one ineligible evaluated object without flattening peers.
+
+    The evaluated world-space triangles become a private asset with an
+    identity transform. Eligible neighbors continue to use their shared local
+    mesh assets and original transforms.
+    """
+    triangles = np.ascontiguousarray(triangles, dtype=np.float64).reshape(-1, 3, 3)
+    if not len(triangles):
+        return None
+    vertices = triangles.reshape(-1, 3)
+    indices = np.arange(len(vertices), dtype=np.int32).reshape(-1, 3)
+    signature = _geometry_content_signature((triangles,))
+    key = hashlib.sha256(b"croquis-world-fallback-v1" + signature).digest()
+    asset = LocalMeshAsset(key, vertices, indices)
+    return LocalMeshInstance(asset, np.eye(4, dtype=np.float64), triangle_offset)
+
+
 def camera_from_object(cam_obj, depsgraph, scene) -> Camera:
     """The scene's camera, at the render's size and pixel shape."""
     r = scene.render
@@ -211,19 +229,19 @@ class BlenderView:
             if obj.type not in {"MESH", "CURVE", "SURFACE", "META", "FONT"}:
                 continue
             is_mesh = obj.type == "MESH"
-            # Depsgraph collection/Geometry Nodes instances can represent
-            # evaluated geometry with semantics not captured by one object
-            # matrix. Leave the existing world-space path authoritative.
+            # Each evaluated mesh entry has its own final instance matrix.
+            # A mesh that is itself an instancer can emit geometry that is not
+            # represented by that one local mesh, so keep that case on the
+            # authoritative world-space path.
             supported_instance = (is_mesh
-                                  and not bool(getattr(inst, "is_instance", False))
                                   and not bool(getattr(obj, "is_instancer", False)))
-            if not supported_instance:
-                gpu_local_complete = False
             try:
                 mesh = obj.data if obj.type == "MESH" else obj.to_mesh()
             except RuntimeError:
+                gpu_local_complete = False
                 continue
             if mesh is None:
+                gpu_local_complete = False
                 continue
             if see_through(obj):
                 if obj.type != "MESH":
@@ -241,7 +259,17 @@ class BlenderView:
                         gpu_local_instances.append(LocalMeshInstance(
                             asset, inst.matrix_world, triangle_offset))
                     else:
+                        fallback = _world_fallback_instance(t, triangle_offset)
+                        if fallback is not None:
+                            gpu_local_instances.append(fallback)
+                        elif len(t):
+                            gpu_local_complete = False
+                elif len(t):
+                    fallback = _world_fallback_instance(t, triangle_offset)
+                    if fallback is None:
                         gpu_local_complete = False
+                    else:
+                        gpu_local_instances.append(fallback)
                 slots = [ms.material for ms in obj.material_slots] or list(mesh.materials)
                 cols = [material_colour(mt, image_cache) for mt in slots] or [None]
                 per = np.array([colour_of(tuple(round(v, 3) for v in (c or DEFAULT_FACE_COLOR)))

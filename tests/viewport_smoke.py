@@ -46,6 +46,18 @@ navigation_stale_publication_index = 0
 original_view_draw = engine.CROQUIS_GPU.view_draw
 
 
+def live_sessions():
+    """Ignore transient RNA wrappers Blender has already removed."""
+    active = []
+    for session in list(engine._instances):
+        try:
+            if not session._closed:
+                active.append(session)
+        except ReferenceError:
+            continue
+    return active
+
+
 def record_view_draw(self, context, depsgraph):
     global publication_events
     space = getattr(context, 'space_data', None)
@@ -74,6 +86,12 @@ scene.view_settings.look = 'AgX - Medium High Contrast'
 scene.croquis.paper = 'white'
 scene.croquis.preset = 'watercolour'
 scene.croquis.source = 'camera'
+evaluated_scene = bpy.context.evaluated_depsgraph_get().scene_eval
+if evaluated_scene.croquis.get('_processing_mode') is None:
+    evaluated_default = evaluated_scene.croquis.processing_mode
+    if evaluated_scene.croquis.get('_processing_mode') is not None:
+        raise AssertionError('Reading processing mode wrote to Blender’s evaluated Scene')
+    report['evaluated_scene_processing_mode_read_only'] = evaluated_default
 area = next(a for a in bpy.context.screen.areas if a.type == 'VIEW_3D')
 area.spaces.active.region_3d.view_perspective = 'CAMERA'
 area.spaces.active.region_3d.view_camera_zoom = 35
@@ -123,7 +141,7 @@ def advance():
         if now - step_started > 12:
             raise TimeoutError(f'Viewport did not publish step {step} while idle')
         region = next(r for r in area.regions if r.type == 'WINDOW')
-        sessions = [e for e in engine._instances if not e._closed]
+        sessions = live_sessions()
         completed = [e for e in sessions if e._view_texture is not None and e._job is None]
         total = sum(e._frame_count for e in sessions)
         (out/'heartbeat.json').write_text(json.dumps({'step': step, 'sessions': len(sessions),
@@ -257,7 +275,7 @@ def advance():
             style_pixels_after = None
         report['cases'].append({'step': step, 'published_frames': total,
                                  'regions': len(completed),
-                                 'largest_step_ms': max(e._max_step_ms for e in completed)})
+                                 'largest_callback_ms': max(e._max_callback_ms for e in completed)})
         if step == 0:
             current = next(e for e in completed if e._view_texture is not None)
             camera = scene_view.camera_from_object(
@@ -287,7 +305,7 @@ def advance():
                     and (navigation_edits < 5 or navigation_published_during < 1
                          or (stale_published_count > navigation_published_stale_before
                              and not stale_ages)
-                         or (stale_ages and max(stale_ages) > 300.0))):
+                         or stale_discard_count > navigation_stale_before)):
                 raise AssertionError(
                     f'Camera updates did not exercise latest-state scheduling: '
                     f'{navigation_edits=}, {stale_discard_count=}, '
@@ -305,6 +323,7 @@ def advance():
                 'stale_publication_ages_ms': stale_ages,
                 'quality': 'full',
                 'resolution': [region.width, region.height],
+                'largest_callback_ms': max(e._max_callback_ms for e in completed),
                 'published_frame_age_ms': max(
                     (e._view_metrics.get('frame_age_ms', 0.0) for e in completed),
                     default=0.0),

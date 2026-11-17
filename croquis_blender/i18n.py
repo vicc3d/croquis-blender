@@ -7,6 +7,16 @@ import bpy
 #: Every word of the panel, the operators and their messages.
 WORDS = {
     "es": {
+        "CPU": "CPU",
+        "GPU": "GPU",
+        "CPU + GPU": "CPU + GPU",
+        "Scene": "Escena",
+        "Processing": "Procesamiento",
+        "Calculate every Croquis drawing pass on the CPU": "Calcula cada etapa del dibujo Croquis en la CPU",
+        "GPU-only drawing is not implemented yet": "El dibujo solo con GPU aún no está implementado",
+        "Use the current hybrid renderer when GPU compute is available": "Usa el renderizador híbrido actual cuando hay cómputo GPU disponible",
+        "GPU-only Croquis rendering is not available yet. Select CPU + GPU (hybrid) or CPU.": "El renderizado de Croquis solo con GPU aún no está disponible. Elige CPU + GPU (híbrido) o CPU.",
+        "CPU + GPU requires GPU compute and storage-buffer support. Select CPU.": "CPU + GPU requiere cómputo GPU y compatibilidad con búferes de almacenamiento. Elige CPU.",
         "Transparent film": "Película transparente",
         "0: no lines, only colour and shade": "0: sin líneas, solo color y sombra",
         "1600 pixels wide": "1600 píxeles de ancho",
@@ -132,6 +142,16 @@ WORDS = {
         "Your own choices": "Tus propias elecciones",
     },
     "pt-BR": {
+        "CPU": "CPU",
+        "GPU": "GPU",
+        "CPU + GPU": "CPU + GPU",
+        "Scene": "Cena",
+        "Processing": "Processamento",
+        "Calculate every Croquis drawing pass on the CPU": "Calcula cada etapa do desenho Croquis na CPU",
+        "GPU-only drawing is not implemented yet": "O desenho só com GPU ainda não foi implementado",
+        "Use the current hybrid renderer when GPU compute is available": "Usa o renderizador híbrido atual quando houver computação GPU disponível",
+        "GPU-only Croquis rendering is not available yet. Select CPU + GPU (hybrid) or CPU.": "O renderizador Croquis só com GPU ainda não está disponível. Escolha CPU + GPU (híbrido) ou CPU.",
+        "CPU + GPU requires GPU compute and storage-buffer support. Select CPU.": "CPU + GPU requer computação GPU e suporte a buffers de armazenamento. Escolha CPU.",
         "Transparent film": "Filme transparente",
         "0: no lines, only colour and shade": "0: sem linhas, só cor e sombra",
         "1600 pixels wide": "1600 pixels de largura",

@@ -9,6 +9,7 @@ import traceback
 import zipfile
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import bpy
 import numpy as np
@@ -73,11 +74,20 @@ try:
         raise AssertionError(f'Imported source checkout instead of ZIP: {module.__file__}')
     report['steps']['install'] = {'status': 'passed', 'module': module_name, 'path': module.__file__}
     for panel in module.ui.classes:
-        if (panel.bl_space_type, panel.bl_region_type, panel.bl_context) != ('PROPERTIES', 'WINDOW', 'render'):
-            raise AssertionError(f'Installed panel is outside Render Properties: {panel.__name__}')
-    report['steps']['render_properties'] = {'status': 'passed', 'panels': [p.__name__ for p in module.ui.classes]}
+        if (panel.bl_space_type, panel.bl_region_type, panel.bl_context) != ('PROPERTIES', 'WINDOW', 'scene'):
+            raise AssertionError(f'Installed panel is outside Scene Properties: {panel.__name__}')
     bpy.context.scene.render.engine = 'CROQUIS_GPU'
     scene = bpy.context.scene
+    croquis_context = SimpleNamespace(scene=SimpleNamespace(
+        render=SimpleNamespace(engine='CROQUIS_GPU')))
+    other_context = SimpleNamespace(scene=SimpleNamespace(
+        render=SimpleNamespace(engine='BLENDER_EEVEE')))
+    for panel in module.ui.classes:
+        if not panel.poll(croquis_context) or panel.poll(other_context):
+            raise AssertionError(f'Panel visibility does not follow the scene render engine: {panel.__name__}')
+    report['steps']['scene_properties'] = {
+        'status': 'passed', 'panels': [p.__name__ for p in module.ui.classes],
+        'hidden_for_other_engines': True}
     scene.render.resolution_x, scene.render.resolution_y = 128, 96
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = 'OPEN_EXR'

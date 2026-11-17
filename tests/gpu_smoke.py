@@ -132,6 +132,7 @@ try:
     depth_pass = GpuDepthPass()
     depth_results = {}
     native_texture = None
+    native_id_texture = None
     cached_projector = None
     try:
         for case_name, mvp, is_perspective in cases:
@@ -141,11 +142,16 @@ try:
             gpu_z, gpu_id, metrics = depth_pass.render(
                 case_tris, mvp, size[0], size[1], is_perspective, geometry_key=depth_key)
             native_texture = depth_pass.texture
+            native_id_texture = depth_pass.id_texture
+            if (native_id_texture is None
+                    or metrics.get("triangle_id_format") != "R32UI"):
+                raise AssertionError(f"{case_name}: native projector did not expose R32UI face IDs")
             cached_z, cached_id, cached_metrics = depth_pass.render(
                 case_tris, mvp, size[0], size[1], is_perspective, geometry_key=depth_key)
             if (not cached_metrics.get("result_cache_hit")
                     or cached_metrics.get("readback_bytes") != 0
                     or depth_pass.texture is not native_texture
+                    or depth_pass.id_texture is not native_id_texture
                     or not np.array_equal(cached_z, gpu_z)
                     or not np.array_equal(cached_id, gpu_id)):
                 raise AssertionError(f"{case_name}: repeated native depth state was not reused exactly")
@@ -265,6 +271,7 @@ try:
         # Drop the test's alias before closing the projector; otherwise it can
         # keep a cached native attachment alive past Blender GPU teardown.
         native_texture = None
+        native_id_texture = None
         cached_projector = None
         depth_pass.close()
     del depth_pass

@@ -60,6 +60,7 @@ try:
     scene.camera = camera
     bpy.context.view_layer.update()
     settings = scene.croquis
+    settings.processing_mode = "cpu"
     settings.preset = "colour_marker"
     settings.source = "camera"
     settings.size = "0"

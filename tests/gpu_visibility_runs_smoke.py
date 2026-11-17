@@ -17,6 +17,7 @@ result = {"status": "failed", "suite": "gpu_visibility_runs",
           "scope": "visibility_gap_repair_and_stable_run_endpoint_compaction",
           "backend_requested": os.getenv("CROQUIS_GPU_BACKEND"), "cases": {}}
 visibility_pass = None
+depth_texture = depth_initial = depth_id_texture = depth_id_shader = None
 try:
     import gpu
     gpu.init()
@@ -66,6 +67,54 @@ try:
             "segments": int(len(gpu_piece[0])), "segments_and_midpoints_exact": True,
         }
 
+    # Exercise edge-to-sample generation with resident depth/ID maps. The GPU
+    # should receive only per-edge endpoints and counts, never sample arrays.
+    depth_values = np.where(np.isfinite(zbuf), zbuf, 0.0).astype(np.float32)
+    depth_initial = gpu.types.Buffer(
+        "FLOAT", [height, width], np.ascontiguousarray(depth_values[::-1]).reshape(-1))
+    depth_texture = gpu.types.GPUTexture((width, height), format="R32F", data=depth_initial)
+    depth_id_texture = gpu.types.GPUTexture((width, height), format="R32UI")
+    id_info = gpu.types.GPUShaderCreateInfo()
+    id_info.local_group_size(8, 8, 1)
+    id_info.sampler(0, "FLOAT_2D", "depth_img")
+    id_info.image(0, "R32UI", "UINT_2D", "ids_out", qualifiers={"WRITE"})
+    id_info.push_constant("IVEC2", "image_size")
+    id_info.compute_source(r"""
+        void main() {
+            ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+            if (p.x >= image_size.x || p.y >= image_size.y) return;
+            float q = texelFetch(depth_img, p, 0).r;
+            imageStore(ids_out, p, uvec4(q == 0.0 ? 0u : 1u));
+        }
+    """)
+    depth_id_shader = gpu.shader.create_from_info(id_info)
+    depth_id_shader.bind()
+    depth_id_shader.uniform_sampler("depth_img", depth_texture)
+    depth_id_shader.image("ids_out", depth_id_texture)
+    depth_id_shader.uniform_int("image_size", (width, height))
+    gpu.compute.dispatch(depth_id_shader, (width + 7) // 8,
+                         (height + 7) // 8, 1)
+    visibility_pass.depth_texture = depth_texture
+    visibility_pass.depth_id_texture = depth_id_texture
+    for perspective in (False, True):
+        gpu_piece = visibility._visible_pieces(
+            ax, ay, aq, bx, by, bq, counts, far3, width, height, perspective,
+            sample_visibility=visibility_pass, zbuf=zbuf)
+        cpu_piece = visibility._visible_pieces(
+            ax, ay, aq, bx, by, bq, counts, far3, width, height, perspective,
+            sample_visibility=None, zbuf=zbuf)
+        if not all(np.array_equal(a, b) for a, b in zip(gpu_piece, cpu_piece)):
+            for name, actual, expected in zip(("segments", "midpoints"), gpu_piece, cpu_piece):
+                if not np.array_equal(actual, expected):
+                    raise AssertionError(
+                        f"GPU-generated {name} mismatch perspective={perspective}: "
+                        f"actual={actual[:8].tolist()}, expected={expected[:8].tolist()}")
+        result["cases"]["resident_segments_perspective" if perspective
+                       else "resident_segments_orthographic"] = {
+            "status": "passed", "samples": int(counts.sum()),
+            "segments": int(len(gpu_piece[0])), "segments_and_midpoints_exact": True,
+        }
+
     class FailedRunPass:
         def visible_runs(self, *args):
             return None
@@ -82,25 +131,55 @@ try:
     if not all(np.array_equal(a, b) for a, b in zip(fallback, expected_fallback)):
         raise AssertionError("failed GPU run pass did not use exact CPU fallback")
     result["cases"]["cpu_fallback"] = {"status": "passed", "exact": True}
-    if visibility_pass.run_dispatches != 2:
+    if visibility_pass.run_dispatches != 4 or visibility_pass.run_edge_dispatches != 2:
         raise AssertionError(
-            f"expected two exercised GPU run dispatches, got {visibility_pass.run_dispatches}")
+            f"expected two legacy and two resident-edge dispatches, got "
+            f"{visibility_pass.run_dispatches}/{visibility_pass.run_edge_dispatches}")
     if visibility_pass.run_fallbacks:
         raise AssertionError(
-            f"GPU run compaction fell back {visibility_pass.run_fallbacks} times")
+            f"GPU run compaction fell back {visibility_pass.run_fallbacks} times: "
+            f"edge_error={visibility_pass.last_edge_error}; "
+            f"sample_error={visibility_pass.last_run_error}")
+    full_sample_readback_bytes = int(
+        counts.sum() * np.dtype(np.float32).itemsize * 2)
+    if (visibility_pass.run_compact_records <= 0
+            or visibility_pass.run_readback_bytes >= full_sample_readback_bytes):
+        raise AssertionError(
+            "GPU run compaction did not reduce readback: "
+            f"records={visibility_pass.run_compact_records}, "
+            f"compact_bytes={visibility_pass.run_readback_bytes}, "
+            f"sample_bytes={full_sample_readback_bytes}")
+    if (visibility_pass.run_depth_upload_bytes != 0
+            or visibility_pass.run_edge_upload_bytes >= visibility_pass.run_full_sample_upload_bytes):
+        raise AssertionError(
+            "resident edge generation did not replace full sample/depth uploads: "
+            f"edge={visibility_pass.run_edge_upload_bytes}, "
+            f"legacy={visibility_pass.run_full_sample_upload_bytes}, "
+            f"depth={visibility_pass.run_depth_upload_bytes}")
     result.update({"status": "passed", "diagnostics": {
         "visibility_dispatches": visibility_pass.dispatches,
         "run_dispatches": visibility_pass.run_dispatches,
         "upload_bytes": visibility_pass.upload_bytes,
+        "run_edge_dispatches": visibility_pass.run_edge_dispatches,
+        "run_edge_upload_bytes": visibility_pass.run_edge_upload_bytes,
+        "run_depth_upload_bytes": visibility_pass.run_depth_upload_bytes,
+        "run_legacy_full_sample_upload_bytes": visibility_pass.run_full_sample_upload_bytes,
         "readback_bytes": visibility_pass.readback_bytes,
+        "run_compact_records": visibility_pass.run_compact_records,
+        "run_compact_readback_bytes": visibility_pass.run_readback_bytes,
+        "run_uncompacted_readback_bytes": visibility_pass.run_uncompacted_readback_bytes,
+        "run_sample_count": visibility_pass.run_sample_count,
+        "full_sample_readback_bytes": full_sample_readback_bytes,
         "run_fallbacks": visibility_pass.run_fallbacks,
         "run_last_ms": visibility_pass.run_last_ms,
+        "run_total_ms": visibility_pass.run_total_ms,
         "gpu_path_exercised": visibility_pass.run_dispatches > 0,
     }})
 except Exception as exc:
     result["error"] = repr(exc)
     result["traceback"] = traceback.format_exc()
 finally:
+    depth_texture = depth_initial = depth_id_texture = depth_id_shader = None
     if visibility_pass:
         visibility_pass.close()
     gc.collect()

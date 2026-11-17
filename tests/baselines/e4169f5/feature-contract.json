@@ -12,6 +12,7 @@
       "custom"
     ],
     "enums": {
+      "processing_mode": ["cpu", "gpu", "cpu_gpu"],
       "technique": ["marker", "watercolour", "ink"],
       "light": ["classic", "sun"],
       "materials": ["colour", "greys", "contrast", "none"],
@@ -20,6 +21,7 @@
       "paper": ["cream", "white", "kraft", "grey", "tracing", "grid", "dots", "custom"]
     },
     "properties": {
+      "processing_mode": {"type": "ENUM", "default": "auto"},
       "preset": {"type": "ENUM", "default": "colour_marker"},
       "hand": {"type": "INT", "default": 60, "min": 0, "max": 100, "subtype": "PERCENTAGE"},
       "outlines": {"type": "BOOLEAN", "default": true},
@@ -53,7 +55,7 @@
     "panels": {
       "CROQUIS_PT_main": {
         "parent": "",
-        "controls": ["preset", "source", "size", "draw", "save"],
+        "controls": ["processing_mode", "preset", "source", "size", "draw", "save"],
         "operators": ["croquis.style_save", "croquis.style_delete", "croquis.draw", "croquis.save"]
       },
       "CROQUIS_PT_line": {"parent": "CROQUIS_PT_main", "controls": ["hand", "outlines", "twice", "breaks"]},

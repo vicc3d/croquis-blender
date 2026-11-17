@@ -59,25 +59,43 @@ class GpuDepthPass:
     def __init__(self):
         self._shader = None
         self.texture = None
+        self.id_texture = None
         self._projector = None
         self._projector_checked = False
         self._projector_error = None
+        self.last_id_upload_bytes = 0
+        self._id_upload_shader = None
+        self._id_upload_initial = None
+        self._id_upload_buffer = None
+        self._sparse_id_upload_shader = None
+        self._sparse_id_upload_initials = ()
+        self._sparse_id_upload_buffers = ()
+        self.last_id_repair_metrics = {}
 
     def close(self):
         """Drop this context's shader reference; safe to call repeatedly."""
         self._shader = None
         self.texture = None
+        self.id_texture = None
+        self.last_id_upload_bytes = 0
+        self._id_upload_initial = self._id_upload_buffer = None
+        self._id_upload_shader = None
+        self._sparse_id_upload_shader = None
+        self._sparse_id_upload_initials = self._sparse_id_upload_buffers = ()
+        self.last_id_repair_metrics = {}
         if self._projector is not None:
             self._projector.close()
             self._projector = None
 
     def render(self, triangles, mvp, width, height, perspective, geometry_key=None,
-               local_instances=None):
+               local_instances=None, readback=True):
         import gpu
         ensure_context()
         # A CPU fallback or empty input must not expose the last native map to
         # a shadow pass as though it belonged to this render.
         self.texture = None
+        self.id_texture = None
+        self.last_id_upload_bytes = 0
         if len(triangles) and not self._projector_checked:
             self._projector_checked = True
             try:
@@ -89,7 +107,8 @@ class GpuDepthPass:
             try:
                 zbuf, index, metrics, self.texture = self._projector.render(
                     triangles, mvp, width, height, perspective, geometry_key,
-                    local_instances=local_instances)
+                    local_instances=local_instances, readback=readback)
+                self.id_texture = self._projector.id_texture
                 return zbuf, index, metrics
             except ValueError as exc:
                 self._projector_error = str(exc)
@@ -97,6 +116,185 @@ class GpuDepthPass:
         result[2]['projection'] = 'cpu_reference_preparation'
         result[2]['fp64_unavailable_reason'] = self._projector_error
         return result
+
+    def upload_reference_ids(self, index):
+        """Replace the native ID texture with the exact CPU reference IDs.
+
+        The hybrid renderer uses this only after detecting material ambiguity.
+        Consumers then share one authoritative GPU texture even though CPU
+        reference resolution remains necessary for those views.
+        """
+        import gpu
+
+        if self.texture is None:
+            return False
+        indices = np.asarray(index, dtype=np.int64)
+        height, width = indices.shape
+        if (int(self.texture.width), int(self.texture.height)) != (width, height):
+            raise ValueError("reference ID dimensions do not match the native depth texture")
+        encoded = np.ascontiguousarray(
+            np.flipud(np.where(indices >= 0, indices + 1, 0)).astype(np.uint32))
+        self._id_upload_initial = gpu.types.Buffer(
+            "UINT", [encoded.size], encoded.reshape(-1))
+        self._id_upload_buffer = gpu.types.GPUStorageBuf(self._id_upload_initial)
+        if (self.id_texture is None
+                or (int(self.id_texture.width), int(self.id_texture.height))
+                    != (width, height)):
+            self.id_texture = gpu.types.GPUTexture((width, height), format="R32UI")
+        if self._id_upload_shader is None:
+            info = gpu.types.GPUShaderCreateInfo()
+            info.local_group_size(8, 8, 1)
+            info.storage_buf(0, "uint", "encoded_ids[]", qualifiers={"READ"})
+            info.image(0, "R32UI", "UINT_2D", "ids_out", qualifiers={"WRITE"})
+            info.push_constant("IVEC2", "image_size")
+            info.compute_source("""
+                void main() {
+                    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+                    if (p.x >= image_size.x || p.y >= image_size.y) return;
+                    uint i = uint(p.y * image_size.x + p.x);
+                    imageStore(ids_out, p, uvec4(encoded_ids[i], 0u, 0u, 0u));
+                }
+            """)
+            self._id_upload_shader = gpu.shader.create_from_info(info)
+        shader = self._id_upload_shader
+        shader.bind()
+        shader.storage_block("encoded_ids", self._id_upload_buffer)
+        shader.image("ids_out", self.id_texture)
+        shader.uniform_int("image_size", (width, height))
+        gpu.compute.dispatch(shader, (width + 7) // 8, (height + 7) // 8, 1)
+        self.last_id_upload_bytes = int(encoded.nbytes)
+        self.last_id_repair_metrics = {
+            "strategy": "full_reference_upload",
+            "changed_pixels": int(indices.size),
+            "candidate_pixels": int(indices.size),
+            "upload_bytes": self.last_id_upload_bytes,
+            "full_upload_bytes": self.last_id_upload_bytes,
+            "fallback_reason": None,
+        }
+        return True
+
+    def upload_reference_id_candidates(self, reference_index, current_index,
+                                       candidate_faces):
+        """Repair candidate-ID pixels in the resident R32UI attachment.
+
+        Only changed pixels whose old or CPU-resolved ID belongs to a
+        conservative candidate face group are patched. If a mismatch falls
+        outside that set, IDs are unclassifiable, or sparse coordinates cost
+        as much as the full image, use the established full-image repair.
+        """
+        import gpu
+
+        self.last_id_upload_bytes = 0
+        self.last_id_repair_metrics = {}
+        if self.texture is None or self.id_texture is None:
+            return False
+        reference = np.asarray(reference_index, dtype=np.int64)
+        current = np.asarray(current_index, dtype=np.int64)
+        candidates = np.asarray(candidate_faces, dtype=bool).reshape(-1)
+        if reference.ndim != 2 or current.shape != reference.shape:
+            raise ValueError("reference and current triangle IDs must be equal 2D images")
+        height, width = reference.shape
+        if (int(self.id_texture.width), int(self.id_texture.height)) != (width, height):
+            raise ValueError("candidate ID repair dimensions do not match the native ID texture")
+        full_upload_bytes = int(reference.size * np.dtype(np.uint32).itemsize)
+        invalid = ((reference >= len(candidates)) | (current >= len(candidates))
+                   | (reference < -1) | (current < -1))
+        mismatch = reference != current
+
+        def full_upload(reason):
+            if not self.upload_reference_ids(reference):
+                return False
+            self.last_id_repair_metrics = {
+                "strategy": "full_reference_upload",
+                "changed_pixels": int(mismatch.sum()),
+                "candidate_pixels": int(mismatch.sum()),
+                "upload_bytes": int(self.last_id_upload_bytes),
+                "full_upload_bytes": full_upload_bytes,
+                "fallback_reason": reason,
+            }
+            return True
+
+        if invalid.any():
+            return full_upload("triangle_id_outside_candidate_table")
+
+        reference_candidate = np.zeros(reference.shape, dtype=bool)
+        current_candidate = np.zeros(current.shape, dtype=bool)
+        ref_live = reference >= 0
+        current_live = current >= 0
+        reference_candidate[ref_live] = candidates[reference[ref_live]]
+        current_candidate[current_live] = candidates[current[current_live]]
+        candidate_pixels = mismatch & (reference_candidate | current_candidate)
+        uncovered = mismatch & ~candidate_pixels
+        if uncovered.any():
+            return full_upload("reference_mismatch_outside_candidate_faces")
+
+        cpu_linear = np.flatnonzero(candidate_pixels)
+        sparse_upload_bytes = int(cpu_linear.size * 2 * np.dtype(np.uint32).itemsize)
+        if not len(cpu_linear):
+            self.last_id_repair_metrics = {
+                "strategy": "no_id_changes",
+                "changed_pixels": 0, "candidate_pixels": 0,
+                "upload_bytes": 0, "full_upload_bytes": full_upload_bytes,
+                "fallback_reason": None,
+            }
+            return True
+        if sparse_upload_bytes >= full_upload_bytes:
+            return full_upload("sparse_patch_not_smaller_than_full_upload")
+
+        rows, cols = np.divmod(cpu_linear, width)
+        texture_linear = np.ascontiguousarray(
+            (height - 1 - rows) * width + cols, dtype=np.uint32)
+        encoded = np.ascontiguousarray(
+            np.where(reference.reshape(-1)[cpu_linear] >= 0,
+                     reference.reshape(-1)[cpu_linear] + 1, 0), dtype=np.uint32)
+        pixel_initial = gpu.types.Buffer("UINT", [len(texture_linear)], texture_linear)
+        id_initial = gpu.types.Buffer("UINT", [len(encoded)], encoded)
+        pixel_buffer = gpu.types.GPUStorageBuf(pixel_initial)
+        id_buffer = gpu.types.GPUStorageBuf(id_initial)
+        if self._sparse_id_upload_shader is None:
+            info = gpu.types.GPUShaderCreateInfo()
+            info.local_group_size(64)
+            info.storage_buf(0, "uint", "pixel_indices[]", qualifiers={"READ"})
+            info.storage_buf(1, "uint", "encoded_ids[]", qualifiers={"READ"})
+            info.image(0, "R32UI", "UINT_2D", "ids_out", qualifiers={"WRITE"})
+            info.push_constant("INT", "count")
+            info.push_constant("INT", "first_pixel")
+            info.push_constant("INT", "image_width")
+            info.compute_source("""
+                void main() {
+                    uint i = uint(first_pixel) + gl_GlobalInvocationID.x;
+                    if (i >= uint(count)) return;
+                    uint linear = pixel_indices[i];
+                    ivec2 pixel = ivec2(int(linear % uint(image_width)),
+                                        int(linear / uint(image_width)));
+                    imageStore(ids_out, pixel, uvec4(encoded_ids[i], 0u, 0u, 0u));
+                }
+            """)
+            self._sparse_id_upload_shader = gpu.shader.create_from_info(info)
+        shader = self._sparse_id_upload_shader
+        shader.bind()
+        shader.storage_block("pixel_indices", pixel_buffer)
+        shader.storage_block("encoded_ids", id_buffer)
+        shader.image("ids_out", self.id_texture)
+        shader.uniform_int("count", len(texture_linear))
+        shader.uniform_int("image_width", width)
+        max_invocations = 64 * 65535
+        for first in range(0, len(texture_linear), max_invocations):
+            groups = min(65535, (len(texture_linear) - first + 63) // 64)
+            shader.uniform_int("first_pixel", first)
+            gpu.compute.dispatch(shader, groups, 1, 1)
+        self._sparse_id_upload_initials = (pixel_initial, id_initial)
+        self._sparse_id_upload_buffers = (pixel_buffer, id_buffer)
+        self.last_id_upload_bytes = sparse_upload_bytes
+        self.last_id_repair_metrics = {
+            "strategy": "sparse_candidate_pixels",
+            "changed_pixels": int(mismatch.sum()),
+            "candidate_pixels": int(cpu_linear.size),
+            "upload_bytes": sparse_upload_bytes,
+            "full_upload_bytes": full_upload_bytes,
+            "fallback_reason": None,
+        }
+        return True
 
     def _render_cpu_projected(self, triangles, mvp, width: int, height: int, perspective: bool):
         """Rasterize triangles to Croquis ``(q, face_index)`` maps on GPU.

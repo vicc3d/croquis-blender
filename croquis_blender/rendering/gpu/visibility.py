@@ -52,13 +52,12 @@ def _create_shader(gpu):
 
 
 def _create_run_shader(gpu):
-    """Evaluate edge visibility and compact its multi-sample runs in one pass."""
+    """Evaluate edge visibility and append only visible-run endpoints."""
     info = gpu.types.GPUShaderCreateInfo()
     info.local_group_size(64)
     info.storage_buf(0, "vec4", "samples[]", qualifiers={"READ"})
     info.storage_buf(1, "float", "depth[]", qualifiers={"READ"})
-    # edge ids and the exact CPU on-screen bit share samples.w; signed values
-    # retain visibility while keeping every supported 4M-sample id exact.
+    info.storage_buf(2, "uint", "endpoint_count[]", qualifiers={"READ", "WRITE"})
     info.image(0, "R32F", "FLOAT_2D", "run_img", qualifiers={"WRITE"})
     info.push_constant("INT", "sample_count")
     info.push_constant("IVEC2", "image_size")
@@ -130,10 +129,149 @@ def _create_run_shader(gpu):
             bool next_shown = next_same && shown(i + 1);
             bool begins = shown_here && (!previous_shown || !previous_same) && next_same && next_shown;
             bool ends = shown_here && (!next_shown || !next_same) && previous_same && previous_shown;
-            float record = 0.0;
-            if (begins) record = float(i + 1);
-            else if (ends) record = -float(i + 1);
-            imageStore(run_img, ivec2(i % uint(output_width), i / uint(output_width)), vec4(record));
+            if (!begins && !ends) return;
+            // The append order is intentionally unspecified. Each record
+            // carries its source sample index, so the small compact result is
+            // sorted on the CPU before endpoints are paired.
+            uint slot = atomicAdd(endpoint_count[0], 1u);
+            int signed_index = begins ? int(i + 1u) : -int(i + 1u);
+            imageStore(run_img,
+                       ivec2(slot % uint(output_width), slot / uint(output_width)),
+                       vec4(float(signed_index)));
+        }
+    """)
+    return gpu.shader.create_from_info(info)
+
+
+def _create_edge_run_shader(gpu):
+    """Generate samples and compact visible runs directly from edge records."""
+    info = gpu.types.GPUShaderCreateInfo()
+    info.local_group_size(64)
+    info.storage_buf(0, "vec4", "edge_endpoints[]", qualifiers={"READ"})
+    info.storage_buf(1, "int", "edge_counts[]", qualifiers={"READ"})
+    info.storage_buf(2, "int", "sample_ends[]", qualifiers={"READ"})
+    info.storage_buf(3, "uint", "endpoint_count[]", qualifiers={"READ", "WRITE"})
+    info.sampler(0, "FLOAT_2D", "depth_img")
+    info.sampler(1, "UINT_2D", "depth_ids_img")
+    info.image(0, "R32F", "FLOAT_2D", "run_img", qualifiers={"WRITE"})
+    info.push_constant("INT", "sample_count")
+    info.push_constant("INT", "edge_count")
+    info.push_constant("IVEC2", "image_size")
+    info.push_constant("BOOL", "perspective")
+    info.push_constant("INT", "output_width")
+    info.compute_source(r"""
+        dvec3 edge_point(int edge, bool end_point) {
+            int first = edge * 6 + (end_point ? 3 : 0);
+            precise dvec3 value = dvec3(edge_endpoints[first].xyz)
+                                + dvec3(edge_endpoints[first + 1].xyz);
+            value = value + dvec3(edge_endpoints[first + 2].xyz);
+            return value;
+        }
+
+        int edge_for_sample(int sample_index) {
+            int low = 0;
+            int high = edge_count;
+            while (low < high) {
+                int middle = low + (high - low) / 2;
+                if (sample_ends[middle] <= sample_index) low = middle + 1;
+                else high = middle;
+            }
+            return low;
+        }
+
+        vec4 sample_at(int sample_index, out int edge) {
+            edge = edge_for_sample(sample_index);
+            int first = edge == 0 ? 0 : sample_ends[edge - 1];
+            int count = edge_counts[edge];
+            double t = double(sample_index - first) / double(count - 1);
+            dvec3 a = edge_point(edge, false);
+            dvec3 b = edge_point(edge, true);
+            precise dvec3 delta = b - a;
+            precise dvec3 scaled = t * delta;
+            precise dvec3 value = a + scaled;
+            return vec4(vec3(value), float(edge + 1));
+        }
+
+        bool on_screen(int sample_index) {
+            int edge;
+            vec4 s = sample_at(sample_index, edge);
+            ivec2 p = ivec2(floor(s.xy));
+            return p.x >= 0 && p.y >= 0 && p.x < image_size.x && p.y < image_size.y
+                   && (!perspective || s.z > 0.0);
+        }
+
+        bool raw_visible(int sample_index) {
+            int edge;
+            vec4 s = sample_at(sample_index, edge);
+            if (!on_screen(sample_index)) return false;
+            ivec2 p = ivec2(floor(s.xy));
+            bool outside = false;
+            float far_q = 3.402823466e+38;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    ivec2 q = p + ivec2(dx, dy);
+                    if (q.x < 0 || q.y < 0 || q.x >= image_size.x || q.y >= image_size.y) {
+                        outside = true;
+                    } else {
+                        ivec2 texel = ivec2(q.x, image_size.y - 1 - q.y);
+                        uint id = texelFetch(depth_ids_img, texel, 0).r;
+                        float value = id == 0u ? -3.402823466e+38
+                                              : texelFetch(depth_img, texel, 0).r;
+                        far_q = min(far_q, value);
+                    }
+                }
+            }
+            return outside || s.z + (0.004 * abs(s.z) + 1e-12) >= far_q;
+        }
+
+        bool raw_at(int sample_index, int delta) {
+            int j = sample_index + delta;
+            return j >= 0 && j < sample_count && raw_visible(j);
+        }
+
+        bool shown(int sample_index) {
+            if (raw_visible(sample_index)) return true;
+            if (!on_screen(sample_index)) return false;
+            int id = edge_for_sample(sample_index);
+            bool p1 = sample_index > 0 && edge_for_sample(sample_index - 1) == id;
+            bool n1 = sample_index + 1 < sample_count
+                      && edge_for_sample(sample_index + 1) == id;
+            bool p2 = sample_index > 1 && edge_for_sample(sample_index - 2) == id;
+            bool n2 = sample_index + 2 < sample_count
+                      && edge_for_sample(sample_index + 2) == id;
+            bool single = p1 && n1 && on_screen(sample_index - 1)
+                          && on_screen(sample_index + 1)
+                          && raw_at(sample_index, -1) && raw_at(sample_index, 1);
+            bool two_right = p1 && n1 && n2 && on_screen(sample_index - 1)
+                             && on_screen(sample_index + 1) && on_screen(sample_index + 2)
+                             && raw_at(sample_index, -1) && !raw_at(sample_index, 1)
+                             && raw_at(sample_index, 2);
+            bool two_left = p2 && p1 && n1 && on_screen(sample_index - 2)
+                            && on_screen(sample_index - 1) && on_screen(sample_index + 1)
+                            && raw_at(sample_index, -2) && !raw_at(sample_index, -1)
+                            && raw_at(sample_index, 1);
+            return single || two_right || two_left;
+        }
+
+        void main() {
+            int i = int(gl_GlobalInvocationID.x);
+            if (i >= sample_count) return;
+            int edge = edge_for_sample(i);
+            bool shown_here = shown(i);
+            bool previous_same = i > 0 && edge_for_sample(i - 1) == edge;
+            bool next_same = i + 1 < sample_count && edge_for_sample(i + 1) == edge;
+            bool previous_shown = previous_same && shown(i - 1);
+            bool next_shown = next_same && shown(i + 1);
+            bool begins = shown_here && (!previous_shown || !previous_same)
+                          && next_same && next_shown;
+            bool ends = shown_here && (!next_shown || !next_same)
+                        && previous_same && previous_shown;
+            if (!begins && !ends) return;
+            uint slot = atomicAdd(endpoint_count[0], 1u);
+            int signed_index = begins ? i + 1 : -(i + 1);
+            imageStore(run_img,
+                       ivec2(int(slot % uint(output_width)), int(slot / uint(output_width))),
+                       vec4(float(signed_index)));
         }
     """)
     return gpu.shader.create_from_info(info)
@@ -149,11 +287,26 @@ class GpuVisibilityPass:
         self._run_shader = None
         self._run_output = None
         self._run_output_size = None
+        self._edge_run_shader = None
+        self._run_count_buffer = None
+        self._run_count_initial = None
+        self.depth_texture = None
+        self.depth_id_texture = None
         self.run_dispatches = 0
+        self.run_edge_dispatches = 0
         self.run_upload_bytes = 0
+        self.run_edge_upload_bytes = 0
+        self.run_depth_upload_bytes = 0
+        self.run_full_sample_upload_bytes = 0
         self.run_readback_bytes = 0
+        self.run_uncompacted_readback_bytes = 0
+        self.run_compact_records = 0
+        self.run_sample_count = 0
         self.run_fallbacks = 0
         self.run_last_ms = 0.0
+        self.run_total_ms = 0.0
+        self.last_run_error = None
+        self.last_edge_error = None
         self.dispatches = 0
         self.upload_bytes = 0
         self.readback_bytes = 0
@@ -165,6 +318,12 @@ class GpuVisibilityPass:
         self._run_shader = None
         self._run_output = None
         self._run_output_size = None
+        self._edge_run_shader = None
+        self._run_count_buffer = None
+        self._run_count_initial = None
+        self.depth_texture = None
+        self.depth_id_texture = None
+        gc.collect()
 
     def __call__(self, sx, sy, sq, on, zbuf, width, height, perspective):
         import gpu
@@ -217,7 +376,6 @@ class GpuVisibilityPass:
             self.readback_bytes += output_size[0] * output_size[1] * 4
             del depth_storage, sample_storage
             del depth_buffer, samples_buffer, shader
-            gc.collect()
         self.last_ms = (time.perf_counter() - started) * 1000.0
         return flags
 
@@ -225,9 +383,9 @@ class GpuVisibilityPass:
                      perspective):
         """Compute visibility, close small gaps, and return ordered run endpoints.
 
-        The texture holds one signed sample index per input sample. Positive
-        records mark run starts and negative records mark ends, preserving the
-        existing output order without atomics or a full visibility readback.
+        The texture holds only signed run-boundary sample indices. A GPU
+        counter reserves output slots; the compact records are sorted on the
+        CPU to preserve the reference ordering before pairing endpoints.
         """
         import gpu
 
@@ -245,20 +403,29 @@ class GpuVisibilityPass:
             self.run_fallbacks += 1
             return None
         started = time.perf_counter()
+        self.last_run_error = None
         try:
             ensure_context()
-            output_size = (min(4096, n), (n + min(4096, n) - 1) // min(4096, n))
+            output_width = min(4096, n)
+            output_size = (output_width, (n + output_width - 1) // output_width)
             if self._run_output_size != output_size:
                 self._run_output = gpu.types.GPUTexture(output_size, format="R32F")
                 self._run_output_size = output_size
             if self._run_shader is None:
                 self._run_shader = _create_run_shader(gpu)
+            if self._run_count_buffer is None:
+                self._run_count_initial = gpu.types.Buffer(
+                    "UINT", [1], np.zeros(1, dtype=np.uint32))
+                self._run_count_buffer = gpu.types.GPUStorageBuf(
+                    self._run_count_initial)
+            self._run_count_buffer.clear_to_zero()
             samples_storage = gpu.types.GPUStorageBuf(samples)
             depth_storage = gpu.types.GPUStorageBuf(depth)
             shader = self._run_shader
             shader.bind()
             shader.storage_block("samples", samples_storage)
             shader.storage_block("depth", depth_storage)
+            shader.storage_block("endpoint_count", self._run_count_buffer)
             shader.image("run_img", self._run_output)
             shader.uniform_int("sample_count", n)
             shader.uniform_int("image_size", (int(width), int(height)))
@@ -270,23 +437,203 @@ class GpuVisibilityPass:
             gpu.compute.dispatch(shader, groups, 1, 1)
             self.run_dispatches += 1
             self.dispatches += 1
-            raw = self._run_output.read()
-            records = np.frombuffer(raw, dtype=np.float32, count=n)
-            starts = np.flatnonzero(records > 0.0)
-            ends = np.flatnonzero(records < 0.0)
+            count_data = self._run_count_buffer.read()
+            record_count = int(np.frombuffer(
+                count_data, dtype=np.uint32, count=1)[0])
+            if record_count > n:
+                raise RuntimeError("GPU run endpoint count exceeds input samples")
+            records = np.zeros(0, dtype=np.float32)
+            output_readback_bytes = 0
+            if record_count:
+                rows = (record_count + output_width - 1) // output_width
+                read_width = (record_count if rows == 1 else output_width)
+                framebuffer = gpu.types.GPUFrameBuffer(
+                    color_slots=[self._run_output])
+                try:
+                    with framebuffer.bind():
+                        raw = framebuffer.read_color(
+                            0, 0, read_width, rows, 1, 0, "FLOAT")
+                    records = np.frombuffer(
+                        raw, dtype=np.float32, count=read_width * rows).copy()
+                finally:
+                    framebuffer = None
+                records = records[records != 0.0]
+                output_readback_bytes = int(read_width * rows * 4)
+            events = np.rint(records).astype(np.int64, copy=False)
+            starts = np.sort(events[events > 0] - 1)
+            ends = np.sort(-events[events < 0] - 1)
             if len(starts) != len(ends):
                 raise RuntimeError("GPU run boundary counts disagree")
             self.run_upload_bytes += int(samples.nbytes + depth.nbytes)
-            self.run_readback_bytes += output_size[0] * output_size[1] * 4
+            count_readback_bytes = np.dtype(np.uint32).itemsize
+            self.run_readback_bytes += count_readback_bytes + output_readback_bytes
+            self.run_uncompacted_readback_bytes += int(
+                output_size[0] * output_size[1] * 4)
+            self.run_compact_records += int(record_count)
+            self.run_sample_count += int(n)
             self.upload_bytes += int(samples.nbytes + depth.nbytes)
-            self.readback_bytes += output_size[0] * output_size[1] * 4
+            self.readback_bytes += count_readback_bytes + output_readback_bytes
             self.run_last_ms = (time.perf_counter() - started) * 1000.0
+            self.run_total_ms += self.run_last_ms
             return starts, ends
-        except Exception:
+        except Exception as exc:
+            self.last_run_error = repr(exc)
             self.run_fallbacks += 1
             return None
         finally:
             for name in ("depth_storage", "samples_storage", "shader"):
                 if name in locals():
                     del locals()[name]
-            gc.collect()
+
+    def visible_runs_from_edges(self, ax, ay, aq, bx, by, bq, sample_counts,
+                                zbuf, width, height, perspective):
+        """Generate edge samples on GPU and return compact visible endpoints.
+
+        ``ax``…``bq`` are the already clipped per-edge endpoints. The GPU
+        interpolates the sample stream, checks the resident depth/ID textures,
+        closes the legacy one/two-sample gaps, and emits only run boundaries.
+        The CPU receives the compact boundary indices, never per-sample data.
+        """
+        import gpu
+
+        counts64 = np.asarray(sample_counts, dtype=np.int64).reshape(-1)
+        self.last_edge_error = None
+        edge_count = len(counts64)
+        if not edge_count:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+        if self.depth_texture is None or self.depth_id_texture is None:
+            # The edge-generated route is only applicable after the renderer
+            # has produced resident depth and ID textures. Before that point,
+            # callers can still use the exact legacy sample route; this is a
+            # capability miss, not a failed GPU dispatch.
+            return None
+        if any(np.asarray(value).shape != (edge_count,)
+               for value in (ax, ay, aq, bx, by, bq)):
+            self.last_edge_error = "edge_endpoint_shape_mismatch"
+            self.run_fallbacks += 1
+            return None
+        if np.any(counts64 < 2):
+            self.last_edge_error = "edge_sample_count_below_two"
+            self.run_fallbacks += 1
+            return None
+        ends64 = np.cumsum(counts64, dtype=np.int64)
+        sample_count = int(ends64[-1])
+        if sample_count > 64 * 65535 or sample_count >= 2**31:
+            self.last_edge_error = "edge_sample_count_exceeds_single_dispatch_limit"
+            self.run_fallbacks += 1
+            return None
+        width, height = int(width), int(height)
+        if ((int(self.depth_texture.width), int(self.depth_texture.height)) != (width, height)
+                or (int(self.depth_id_texture.width), int(self.depth_id_texture.height))
+                    != (width, height)):
+            self.last_edge_error = "resident_depth_texture_dimensions_mismatch"
+            self.run_fallbacks += 1
+            return None
+
+        starts = np.column_stack((ax, ay, aq)).astype(np.float64, copy=False)
+        ends = np.column_stack((bx, by, bq)).astype(np.float64, copy=False)
+
+        def split3(values):
+            high = values.astype(np.float32)
+            remainder = values - high.astype(np.float64)
+            middle = remainder.astype(np.float32)
+            low = (remainder - middle.astype(np.float64)).astype(np.float32)
+            return high, middle, low
+
+        endpoint_data = np.zeros((edge_count, 6, 4), dtype=np.float32)
+        for first, values in ((0, starts), (3, ends)):
+            high, middle, low = split3(values)
+            endpoint_data[:, first, :3] = high
+            endpoint_data[:, first + 1, :3] = middle
+            endpoint_data[:, first + 2, :3] = low
+        endpoint_data = np.ascontiguousarray(endpoint_data.reshape(-1, 4))
+        counts = np.ascontiguousarray(counts64, dtype=np.int32)
+        sample_ends = np.ascontiguousarray(ends64, dtype=np.int32)
+        descriptor_bytes = int(endpoint_data.nbytes + counts.nbytes + sample_ends.nbytes)
+        started = time.perf_counter()
+        self.last_run_error = None
+        endpoint_storage = counts_storage = ends_storage = shader = None
+        framebuffer = None
+        try:
+            ensure_context()
+            output_width = min(4096, sample_count)
+            output_size = (output_width,
+                           (sample_count + output_width - 1) // output_width)
+            if self._run_output_size != output_size:
+                self._run_output = gpu.types.GPUTexture(output_size, format="R32F")
+                self._run_output_size = output_size
+            if self._edge_run_shader is None:
+                self._edge_run_shader = _create_edge_run_shader(gpu)
+            if self._run_count_buffer is None:
+                self._run_count_initial = gpu.types.Buffer(
+                    "UINT", [1], np.zeros(1, dtype=np.uint32))
+                self._run_count_buffer = gpu.types.GPUStorageBuf(self._run_count_initial)
+            self._run_count_buffer.clear_to_zero()
+            endpoint_storage = gpu.types.GPUStorageBuf(endpoint_data)
+            counts_storage = gpu.types.GPUStorageBuf(counts)
+            ends_storage = gpu.types.GPUStorageBuf(sample_ends)
+            shader = self._edge_run_shader
+            shader.bind()
+            shader.storage_block("edge_endpoints", endpoint_storage)
+            shader.storage_block("edge_counts", counts_storage)
+            shader.storage_block("sample_ends", ends_storage)
+            shader.storage_block("endpoint_count", self._run_count_buffer)
+            shader.uniform_sampler("depth_img", self.depth_texture)
+            shader.uniform_sampler("depth_ids_img", self.depth_id_texture)
+            shader.image("run_img", self._run_output)
+            shader.uniform_int("sample_count", sample_count)
+            shader.uniform_int("edge_count", edge_count)
+            shader.uniform_int("image_size", (width, height))
+            shader.uniform_int("perspective", int(bool(perspective)))
+            shader.uniform_int("output_width", output_width)
+            gpu.compute.dispatch(shader, (sample_count + 63) // 64, 1, 1)
+            self.run_dispatches += 1
+            self.run_edge_dispatches += 1
+            self.dispatches += 1
+            count_data = self._run_count_buffer.read()
+            record_count = int(np.frombuffer(count_data, dtype=np.uint32, count=1)[0])
+            if record_count > sample_count:
+                raise RuntimeError("GPU run endpoint count exceeds the input sample count")
+            records = np.zeros(0, dtype=np.float32)
+            output_readback_bytes = 0
+            if record_count:
+                rows = (record_count + output_width - 1) // output_width
+                read_width = record_count if rows == 1 else output_width
+                framebuffer = gpu.types.GPUFrameBuffer(color_slots=[self._run_output])
+                try:
+                    with framebuffer.bind():
+                        raw = framebuffer.read_color(
+                            0, 0, read_width, rows, 1, 0, "FLOAT")
+                    records = np.frombuffer(
+                        raw, dtype=np.float32, count=read_width * rows).copy()
+                finally:
+                    framebuffer = None
+                records = records[records != 0.0]
+                output_readback_bytes = int(read_width * rows * 4)
+            events = np.rint(records).astype(np.int64, copy=False)
+            run_starts = np.sort(events[events > 0] - 1)
+            run_ends = np.sort(-events[events < 0] - 1)
+            if len(run_starts) != len(run_ends):
+                raise RuntimeError("GPU run boundary counts disagree")
+            count_readback_bytes = np.dtype(np.uint32).itemsize
+            compact_readback = count_readback_bytes + output_readback_bytes
+            full_sample_upload = int(sample_count * 4 * 4 + width * height * 4)
+            self.run_upload_bytes += descriptor_bytes
+            self.run_edge_upload_bytes += descriptor_bytes
+            self.run_full_sample_upload_bytes += full_sample_upload
+            self.run_readback_bytes += compact_readback
+            self.run_uncompacted_readback_bytes += int(sample_count * 4)
+            self.run_compact_records += int(record_count)
+            self.run_sample_count += sample_count
+            self.upload_bytes += descriptor_bytes
+            self.readback_bytes += compact_readback
+            self.run_last_ms = (time.perf_counter() - started) * 1000.0
+            self.run_total_ms += self.run_last_ms
+            return run_starts, run_ends
+        except Exception as exc:
+            self.last_edge_error = repr(exc)
+            self.run_fallbacks += 1
+            return None
+        finally:
+            framebuffer = None
+            endpoint_storage = counts_storage = ends_storage = shader = None

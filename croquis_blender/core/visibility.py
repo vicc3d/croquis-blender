@@ -235,6 +235,30 @@ def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp,
                     sample_visibility=None, zbuf=None):
     """The visible pieces of a batch of screen segments sampled ``n`` times
     each: ``(segs (k, 4), mid (k, 3))``, the middle sample's x, y, q."""
+    edge_run_provider = getattr(sample_visibility, "visible_runs_from_edges", None)
+    if edge_run_provider is not None:
+        runs = edge_run_provider(ax, ay, aq, bx, by, bq, n, zbuf,
+                                 width, height, persp)
+        if runs is not None:
+            starts, ends = runs
+            edge_ends = np.cumsum(n, dtype=np.int64)
+            edge_starts = np.r_[0, edge_ends[:-1]]
+
+            def points_at(sample_indices):
+                edge_ids = np.searchsorted(edge_ends, sample_indices, side="right")
+                t = ((sample_indices - edge_starts[edge_ids])
+                     / (n[edge_ids] - 1))
+                return np.column_stack((
+                    ax[edge_ids] + t * (bx[edge_ids] - ax[edge_ids]),
+                    ay[edge_ids] + t * (by[edge_ids] - ay[edge_ids]),
+                    aq[edge_ids] + t * (bq[edge_ids] - aq[edge_ids])))
+
+            endpoints_a = points_at(starts)
+            endpoints_b = points_at(ends)
+            segs = np.column_stack((endpoints_a[:, :2], endpoints_b[:, :2]))
+            mid = points_at((starts + ends) // 2)
+            return segs, mid
+
     ids = np.repeat(np.arange(len(n)), n)
     first = np.repeat(np.cumsum(n) - n, n)
     t = (np.arange(len(ids)) - first) / np.repeat(n - 1, n)

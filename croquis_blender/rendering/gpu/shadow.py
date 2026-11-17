@@ -146,16 +146,22 @@ bool blocked(vec3 p) {
     if (xy.x < 0 || xy.y < 0 || xy.x >= map_size.x || xy.y >= map_size.y) return false;
     if (map_native) xy.y = map_size.y - 1 - xy.y;
     vec4 sample_depth = texelFetch(shadow_img, xy, 0);
-    // Native RG32F stores zero in empty texels, with ID+1 in green.
+    // The integer attachment is authoritative for native-map occupancy.
     // Empty texels are -infinity in the NumPy reference, never occluders.
-    if (map_native && sample_depth.g < 0.5) return false;
+    if (map_native && texelFetch(shadow_ids_img, xy, 0).r == 0u) return false;
     return sample_depth.r > -c.z + 1e-6;
+}
+int triangle_at(ivec2 pixel, int linear_index) {
+    if (!view_ids_native) return indices[linear_index];
+    ivec2 texture_pixel = ivec2(pixel.x, image_size.y - 1 - pixel.y);
+    uint encoded = texelFetch(view_triangle_ids_tex, texture_pixel, 0).r;
+    return encoded == 0u ? -1 : int(encoded - 1u);
 }
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (pixel.x >= image_size.x || pixel.y >= image_size.y) return;
     int i = pixel.y * image_size.x + pixel.x;
-    int triangle = indices[i];
+    int triangle = triangle_at(pixel, i);
     vec4 plane = triangle >= 0 ? planes[triangle] : vec4(0.0);
     float facing = dot(plane.xyz, light);
     vec3 normal = facing < 0.0 ? -plane.xyz : plane.xyz;
@@ -193,25 +199,37 @@ void main() {
 """
 
 _SETTLE_SOURCE = r"""
+int triangle_at(ivec2 pixel, int linear_index) {
+    if (!view_ids_native) return indices[linear_index];
+    ivec2 texture_pixel = ivec2(pixel.x, image_size.y - 1 - pixel.y);
+    uint encoded = texelFetch(view_triangle_ids_tex, texture_pixel, 0).r;
+    return encoded == 0u ? -1 : int(encoded - 1u);
+}
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (pixel.x >= image_size.x || pixel.y >= image_size.y) return;
     int i = pixel.y * image_size.x + pixel.x;
-    bool model = indices[i] >= 0;
+    bool model = triangle_at(pixel, i) >= 0;
     float covered = 0.0;
     float region = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), image_size - ivec2(1));
             int j = q.y * image_size.x + q.x;
-            if ((indices[j] >= 0) == model) {
+            if ((triangle_at(q, j) >= 0) == model) {
                 covered += coverage[j];
                 region += 1.0;
             }
         }
     }
     float flag = covered / max(region, 1e-9) >= 0.5 ? (model ? 1.0 : 2.0) : 0.0;
-    imageStore(flag_img, pixel, vec4(flag));
+    // ``indices`` is uploaded in NumPy's top-left row order, while the native
+    // depth/ID attachment is sampled in GPU texture coordinates (bottom-left).
+    // Resident consumers need those rows aligned. The compatibility readback
+    // keeps its historical orientation so its NumPy masks remain unchanged.
+    ivec2 output_pixel = pixel;
+    if (resident_alignment) output_pixel.y = image_size.y - 1 - pixel.y;
+    imageStore(flag_img, output_pixel, vec4(flag));
 }
 """
 
@@ -219,14 +237,16 @@ void main() {
 class GpuShadowPass:
     """Reconstruct and settle four shadow samples per pixel on the GPU.
 
-    Only the two final masks cross to the shared NumPy shading coordinator;
-    world-point images and the eight CPU reconstruction passes disappear.
+    The compatibility path returns two NumPy masks; the resident path returns
+    the packed R32F flag texture directly so face-map compute can consume it.
+    World-point images and the eight CPU reconstruction passes disappear.
     """
 
     def __init__(self):
         self._cover_shader = None
         self._settle_shader = None
         self.shadow_texture = None
+        self.shadow_id_texture = None
         self._flags_texture = None
         self._flags_size = None
         self.last_metrics = {}
@@ -235,19 +255,33 @@ class GpuShadowPass:
     def close(self):
         self._cover_shader = self._settle_shader = None
         self.shadow_texture = None
+        self.shadow_id_texture = None
         self._flags_texture = None
         self._flags_size = None
         self.preparation = None
 
-    def render(self, view, normals, light, pack):
+    def render(self, view, normals, light, pack, view_id_texture=None,
+               return_texture=False):
         import gpu
         import time
         from ...core.shadow import ground_level
 
         started = time.perf_counter()
         ensure_context()
-        height, width = view.index.shape
+        width, height = int(view.bw), int(view.bh)
+        view_ids_native = view_id_texture is not None
+        if view_ids_native and (int(view_id_texture.width),
+                                int(view_id_texture.height)) != (width, height):
+            raise ValueError("resident view IDs must match the shadow view dimensions")
         light_matrix, texel, smap = pack
+        if smap is None:
+            if self.shadow_texture is None:
+                raise ValueError("a resident shadow depth texture is required when its CPU map is omitted")
+            map_width, map_height = int(self.shadow_texture.width), int(self.shadow_texture.height)
+            shadow_depth_values = np.empty(0, dtype=np.float32)
+        else:
+            shadow_depth_values = np.asarray(smap, dtype=np.float32)
+            map_height, map_width = map(int, shadow_depth_values.shape)
         points = view.tris.reshape(-1, 3)
         lo, hi = (self.preparation.bounds if self.preparation is not None
                   else (points.min(axis=0), points.max(axis=0)))
@@ -266,10 +300,12 @@ class GpuShadowPass:
             rays[:, :3] = (projected[0], projected[1] - projected[0], projected[2] - projected[0])
             ray_planes.append(rays.reshape(-1))
         transforms = np.asarray(np.r_[inverse.T.reshape(-1), light_matrix.T.reshape(-1), *ray_planes], dtype=np.float32)
-        data = [np.asarray(view.index, dtype=np.int32),
+        view_indices = (np.asarray(view.index, dtype=np.int32) if not view_ids_native
+                        else np.zeros(1, dtype=np.int32))
+        data = [view_indices,
                 np.asarray(planes, dtype=np.float32),
                 np.asarray(transforms, dtype=np.float32),
-                np.asarray(smap, dtype=np.float32),
+                shadow_depth_values,
                 np.zeros(width * height, dtype=np.float32),
                 np.zeros(0, dtype=np.uint32)]
         prepared = time.perf_counter()
@@ -301,6 +337,8 @@ class GpuShadowPass:
             info.typedef_source('struct ProjectionData { mat4 inverse_view; mat4 light_view; vec4 ray_planes[9]; };')
             info.uniform_buf(0, 'ProjectionData', 'projections')
             info.sampler(0, 'FLOAT_2D', 'shadow_img')
+            info.sampler(1, 'UINT_2D', 'shadow_ids_img')
+            info.sampler(2, 'UINT_2D', 'view_triangle_ids_tex')
             info.push_constant('IVEC2', 'image_size')
             info.push_constant('IVEC2', 'map_size')
             info.push_constant('VEC3', 'light')
@@ -310,16 +348,25 @@ class GpuShadowPass:
             info.push_constant('FLOAT', 'ground_reach')
             info.push_constant('BOOL', 'affine_rays')
             info.push_constant('BOOL', 'map_native')
+            info.push_constant('BOOL', 'view_ids_native')
             info.compute_source(_COVER_SOURCE)
             self._cover_shader = gpu.shader.create_from_info(info)
             info = gpu.types.GPUShaderCreateInfo()
             info.local_group_size(8, 8, 1)
             info.storage_buf(0, 'int', 'indices[]', qualifiers={'READ'})
             info.storage_buf(1, 'float', 'coverage[]', qualifiers={'READ'})
+            info.sampler(0, 'UINT_2D', 'view_triangle_ids_tex')
             info.image(0, 'R32F', 'FLOAT_2D', 'flag_img', qualifiers={'WRITE'})
             info.push_constant('IVEC2', 'image_size')
+            info.push_constant('BOOL', 'resident_alignment')
+            info.push_constant('BOOL', 'view_ids_native')
             info.compute_source(_SETTLE_SOURCE)
             self._settle_shader = gpu.shader.create_from_info(info)
+        native_map = (self.shadow_texture is not None
+                      and self.shadow_id_texture is not None)
+        shadow_ids = (self.shadow_id_texture if native_map else
+                      gpu.types.GPUTexture((1, 1), format='R32UI'))
+        view_ids = view_id_texture if view_ids_native else shadow_ids
         try:
             shader = self._cover_shader
             shader.bind()
@@ -327,33 +374,63 @@ class GpuShadowPass:
                 shader.storage_block(name, resources[slot][1])
             shader.uniform_block('projections', resources[2][1])
             shader.uniform_sampler('shadow_img', resources[3][1])
+            shader.uniform_sampler('shadow_ids_img', shadow_ids)
+            shader.uniform_sampler('view_triangle_ids_tex', view_ids)
             shader.uniform_int('image_size', (width, height))
-            shader.uniform_int('map_size', (smap.shape[1], smap.shape[0]))
+            shader.uniform_int('map_size', (map_width, map_height))
             shader.uniform_float('light', tuple(float(v) for v in light))
             shader.uniform_float('texel', float(texel))
             shader.uniform_float('ground_z', ground_z)
             shader.uniform_float('ground_centre', tuple(float(v) for v in centre[:2]))
             shader.uniform_float('ground_reach', reach)
             shader.uniform_int('affine_rays', int(affine_rays))
-            shader.uniform_int('map_native', int(self.shadow_texture is not None))
+            shader.uniform_int('map_native', int(native_map))
+            shader.uniform_int('view_ids_native', int(view_ids_native))
             gpu.compute.dispatch(shader, (width + 7) // 8, (height + 7) // 8, 1)
             shader = self._settle_shader
             shader.bind()
             for name, index in (('indices', 0), ('coverage', 4)):
                 shader.storage_block(name, resources[index][1])
+            shader.uniform_sampler('view_triangle_ids_tex', view_ids)
             shader.image('flag_img', resources[5][1])
             shader.uniform_int('image_size', (width, height))
+            shader.uniform_int('resident_alignment', int(return_texture))
+            shader.uniform_int('view_ids_native', int(view_ids_native))
             gpu.compute.dispatch(shader, (width + 7) // 8, (height + 7) // 8, 1)
             submitted = time.perf_counter()
-            flags = np.frombuffer(resources[5][1].read(), dtype=np.float32).copy().reshape(height, width)
+            flags = (None if return_texture else
+                     np.frombuffer(resources[5][1].read(), dtype=np.float32)
+                     .copy().reshape(height, width))
         finally:
             resources.clear()
-        self.last_metrics = {'passes': 2, 'upload_bytes': sum(a.nbytes for a in data),
-                             'readback_bytes': flags.nbytes,
+        index_buffer_bytes = int(data[0].nbytes)
+        index_upload_bytes = 0 if view_ids_native else index_buffer_bytes
+        plane_table_upload_bytes = int(data[1].nbytes)
+        projection_upload_bytes = int(data[2].nbytes)
+        shadow_depth_upload_bytes = int(data[3].nbytes if self.shadow_texture is None else 0)
+        coverage_init_upload_bytes = int(data[4].nbytes)
+        upload_bytes = (index_buffer_bytes + plane_table_upload_bytes
+                        + projection_upload_bytes + shadow_depth_upload_bytes
+                        + coverage_init_upload_bytes)
+        self.last_metrics = {'passes': 2, 'upload_bytes': upload_bytes,
+                             'index_upload_bytes': index_upload_bytes,
+                             'index_buffer_bytes': index_buffer_bytes,
+                             'view_index_pixels_avoided': (
+                                 width * height if view_ids_native else 0),
+                             'view_id_texture_used': bool(view_ids_native),
+                             'view_id_texture_readback_bytes': 0,
+                             'plane_table_upload_bytes': plane_table_upload_bytes,
+                             'projection_upload_bytes': projection_upload_bytes,
+                             'shadow_depth_upload_bytes': shadow_depth_upload_bytes,
+                             'coverage_init_upload_bytes': coverage_init_upload_bytes,
+                             'readback_bytes': 0 if return_texture else flags.nbytes,
                              'cpu_prepare_ms': (prepared-started)*1000,
                              'storage_upload_ms': (uploaded-prepared)*1000,
                              'submit_ms': (submitted-uploaded)*1000,
                              'completion_ms': (time.perf_counter()-submitted)*1000,
                              'total_ms': (time.perf_counter() - started) * 1000.0,
+                             'resident_flags': bool(return_texture),
                              'cpu_fallback': False}
+        if return_texture:
+            return self._flags_texture
         return flags == 1, flags == 2

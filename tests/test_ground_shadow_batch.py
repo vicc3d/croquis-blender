@@ -171,16 +171,20 @@ def test_ground_plane_homography_matches_scalar_in_perspective(monkeypatch):
     ], dtype=np.float64)
     far_view = SimpleNamespace(index=index, tris=tris, M=far_matrix)
     assert shadow._ground_plane_homography(far_matrix, 0.0) is not None
+    far_expected = np.stack([
+        shadow.ground_shadow(far_view, light, pack=pack, at=at)
+        for at in shadow.SAMPLES
+    ])
     fallback = shadow._ground_shadow_samples_homography(
         far_view, np.array([24]), np.array([32]),
         np.asarray(shadow.SAMPLES, dtype=np.float64), 128, 0.0,
         np.array([0.0, 0.0, 0.0]), 2.0, 4.0, light, 0.01,
         pack, None)
-    assert fallback is None
-    far_expected = np.stack([
-        shadow.ground_shadow(far_view, light, pack=pack, at=at)
-        for at in shadow.SAMPLES
-    ])
+    # A clipped far-plane sample may use the local ray path inside the
+    # homography batch; it need not reject the entire batch. Any result must
+    # preserve the reference's strict t < 1 rule.
+    if fallback is not None:
+        np.testing.assert_array_equal(fallback, far_expected)
     far_actual = shadow.ground_shadow_samples(far_view, light, pack=pack)
     np.testing.assert_array_equal(far_actual, far_expected)
 

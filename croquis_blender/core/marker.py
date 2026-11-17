@@ -147,11 +147,65 @@ def long_axis_angles(plane: np.ndarray, angles: np.ndarray,
     """Turn the strokes of every long, narrow area (a board, a slat, a
     beam as seen) along its length: the main axis of its pixels, when it is
     ``ratio`` times longer than wide. Squarer areas keep ``angles``."""
+    ys, xs = np.nonzero(plane >= 0)
+    ids = plane[ys, xs]
+    return _long_axis_angles_from_samples(ids, xs, ys, angles, ratio)
+
+
+def long_axis_angles_from_face_ids(index: np.ndarray, plane_of: np.ndarray,
+                                   angles: np.ndarray,
+                                   ratio: float = 2.2) -> np.ndarray:
+    """Apply the long-area rule without materializing a per-pixel plane map.
+
+    ``index`` is the visible triangle ID image and ``plane_of`` maps each
+    triangle to its oriented plane. This is the resident-map path's CPU
+    reduction until those moments are computed on the GPU.
+    """
+    ys, xs = np.nonzero(index >= 0)
+    if not len(xs):
+        return angles
+    face_ids = np.asarray(index[ys, xs], dtype=np.int64)
+    plane_ids = np.asarray(plane_of, dtype=np.int64)[face_ids]
+    valid = (plane_ids >= 0) & (plane_ids < len(angles))
+    return _long_axis_angles_from_samples(plane_ids[valid], xs[valid], ys[valid],
+                                          angles, ratio)
+
+
+def long_axis_angles_from_moments(moments: np.ndarray, angles: np.ndarray,
+                                  ratio: float = 2.2) -> np.ndarray:
+    """Apply the long-area rule from per-plane integer coordinate moments.
+
+    ``moments`` columns are count, sum(x), sum(y), sum(x²), sum(y²), and
+    sum(xy). They can be reduced on the GPU without returning a pixel map.
+    """
+    values = np.asarray(moments, dtype=np.uint64)
+    out = np.asarray(angles).copy()
+    if values.ndim != 2 or values.shape[1] != 6:
+        raise ValueError("face moments must have six integer columns")
+    count = values[:, 0].astype(np.float64)
+    if len(count) > len(out):
+        raise ValueError("face moment plane count exceeds the angle table")
+    ok = count > 30
+    safe_count = np.where(count > 0, count, 1.0)
+    mx = values[:, 1].astype(np.float64) / safe_count
+    my = values[:, 2].astype(np.float64) / safe_count
+    cxx = np.maximum(values[:, 3].astype(np.float64) / safe_count - mx * mx, 0.0)
+    cyy = np.maximum(values[:, 4].astype(np.float64) / safe_count - my * my, 0.0)
+    cxy = values[:, 5].astype(np.float64) / safe_count - mx * my
+    tr = cxx + cyy
+    det = cxx * cyy - cxy * cxy
+    disc = np.sqrt(np.maximum(tr * tr / 4 - det, 0.0))
+    l1, l2 = tr / 2 + disc, np.maximum(tr / 2 - disc, 1e-9)
+    long = ok & (l1 / l2 > ratio * ratio)
+    axis = 0.5 * np.arctan2(2 * cxy, cxx - cyy)
+    out[:len(count)][long] = axis[long]
+    return out
+
+
+def _long_axis_angles_from_samples(ids, xs, ys, angles, ratio):
     n = len(angles)
-    ids = plane[plane >= 0]
     if not len(ids):
         return angles
-    ys, xs = np.nonzero(plane >= 0)
     cnt = np.bincount(ids, minlength=n).astype(np.float64)
     ok = cnt > 30
     cnt[cnt == 0] = 1.0

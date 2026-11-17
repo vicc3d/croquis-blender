@@ -24,6 +24,7 @@ report = {'status': 'failed', 'suite': 'gpu_shadow', 'cases': {}, 'cpu_fallback'
 model_shadow_samples_nonempty = False
 gpu_pass = None
 depth_pass = None
+resident_flags = resident_framebuffer = None
 try:
     import gpu
     gpu.init()
@@ -93,7 +94,27 @@ try:
                 for native in (False, True):
                     name = f'{geometry}_{projection.lower()}_{kind}_{"native" if native else "uploaded"}'
                     gpu_pass.shadow_texture = depth_pass.texture if native else None
+                    gpu_pass.shadow_id_texture = depth_pass.id_texture if native else None
                     actual_cast, actual_ground = gpu_pass.render(view, normals, light, gpu_pack if native else pack)
+                    resident_flags = gpu_pass.render(
+                        view, normals, light, gpu_pack if native else pack,
+                        return_texture=True)
+                    resident_framebuffer = gpu.types.GPUFrameBuffer(
+                        color_slots=[resident_flags])
+                    with resident_framebuffer.bind():
+                        flag_values = np.asarray(resident_framebuffer.read_color(
+                            0, 0, 384, 240, 1, 0, 'FLOAT'), dtype=np.float32
+                        ).reshape(240, 384)[::-1].copy()
+                    resident_cast, resident_ground = flag_values == 1.0, flag_values == 2.0
+                    if (not np.array_equal(resident_cast, actual_cast)
+                            or not np.array_equal(resident_ground, actual_ground)
+                            or gpu_pass.last_metrics.get('readback_bytes') != 0
+                            or not gpu_pass.last_metrics.get('resident_flags')):
+                        raise AssertionError(
+                            f'{geometry}_{projection.lower()}_{kind}: resident flags differ from readback masks '
+                            f'(cast changed={np.count_nonzero(resident_cast != actual_cast)}, '
+                            f'ground changed={np.count_nonzero(resident_ground != actual_ground)})')
+                    resident_flags = resident_framebuffer = None
                     metrics = {}
                     for label, expected, actual in (('model', expected_cast, actual_cast),
                                                      ('ground', expected_ground, actual_ground)):
@@ -107,6 +128,7 @@ try:
                             raise AssertionError(f'{name} {label}: IoU {iou:.6g} < .98')
                     report['cases'][name] = {
                         'status': 'passed', **metrics,
+                        'resident_flags_exact': True,
                         'cpu_model_sample_masks_exact': True,
                         'cpu_settled_model_mask_exact': True,
                         'cpu_model_sample_pixels': [int(mask.sum()) for mask in actual_cast_samples],
@@ -120,6 +142,7 @@ except Exception as exc:
     report['error'] = repr(exc)
     report['traceback'] = traceback.format_exc()
 finally:
+    resident_flags = resident_framebuffer = None
     if gpu_pass is not None:
         gpu_pass.close()
     gpu_pass = None

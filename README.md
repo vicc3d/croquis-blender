@@ -1,12 +1,14 @@
 # Croquis for Blender
 
-**Development 0.7.9 — Blender 5.3.0:** an experimental **Croquis GPU** render
-engine is now available for Rendered viewport and F12. Existing CPU drawing
-and vector exports are retained. See [GPU usage, tests and current limits](docs/development/gpu-renderer.md).
+**Development 0.7.9 — Blender 5.3.0:** one **Croquis** render engine supports
+**CPU**, **CPU + GPU** (the current hybrid renderer), and **GPU** (in
+development) for Rendered viewport and F12. Existing CPU drawing and vector
+exports are retained. See [GPU usage, tests and current limits](docs/development/gpu-renderer.md).
 
-The complete original Croquis panel is now in **Render Properties → Croquis**,
-including presets, line/technique/light/hatching/paper controls and drawing/export.
-See [panel parity and validation](docs/development/render-settings-parity.md).
+Croquis controls appear in **Scene Properties** only while the Croquis render
+engine is active. The panel includes processing mode, presets, line,
+technique/light, hatching, paper and drawing/export controls. See
+[panel parity and validation](docs/development/render-settings-parity.md).
 
 **[English](#english) · [Español](#español) · [Português](#português)**
 
@@ -53,8 +55,6 @@ style and press a button.
 - **Large scenes:** fine detail is simplified as a hand would; a scene of
   1.7 million triangles draws in about 40 seconds.
 
-![The original Croquis controls in Render Properties](docs/img/croquis-render-properties.png)
-
 ### Install
 
 In Blender, **Edit ▸ Preferences ▸ Get Extensions**, look for *Croquis*
@@ -65,7 +65,7 @@ Or download `croquis-blender-<version>.zip` from
 
 ### Use
 
-Open **Render Properties → Croquis**. Choose a style,
+Choose **Croquis** in the render engine selector, then open **Scene Properties → Croquis**. Choose a processing mode and style,
 draw from the **Camera** or from **This view**, pick a size and press
 **Draw the view**: the drawing opens in an image editor. **Save the
 drawing…** writes it as PNG, SVG in layers or PDF.
@@ -137,7 +137,7 @@ posterior.
 
 ### Uso
 
-Abre **Propiedades de renderizado → Croquis**. Elige un estilo,
+Elige **Croquis** en el selector de motor y abre **Propiedades de escena → Croquis**. Elige el modo de procesamiento y un estilo,
 dibuja desde la **Cámara** o desde **Esta vista**, elige el tamaño y pulsa
 **Dibujar la vista**: el dibujo se abre en un editor de imagen. **Guardar
 el dibujo…** lo guarda en PNG, SVG por capas o PDF.
@@ -196,7 +196,7 @@ posterior.
 
 ### Uso
 
-Abra **Propriedades de renderização → Croquis**. Escolha um estilo,
+Escolha **Croquis** no seletor de renderizador e abra **Propriedades da cena → Croquis**. Escolha o modo de processamento e um estilo,
 desenhe a partir da **Câmera** ou de **Esta vista**, escolha o tamanho e
 clique em **Desenhar a vista**: o desenho abre num editor de imagem.
 **Salvar o desenho…** salva em PNG, SVG em camadas ou PDF.

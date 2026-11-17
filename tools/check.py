@@ -36,6 +36,7 @@ SCRIPTS = {
             ROOT / "tests" / "gpu_face_maps_smoke.py",
             ROOT / "tests" / "gpu_material_ties_smoke.py",
             ROOT / 'tests' / 'gpu_visibility_runs_smoke.py',
+            ROOT / 'tests' / 'gpu_mixed_instances_smoke.py',
             ROOT / "tests" / "gpu_watercolour_smoke.py", ROOT / "tests" / "gpu_raster_smoke.py",
             ROOT / "tests" / "engine_f12_smoke.py", ROOT / 'tests' / 'gpu_presentation_smoke.py',
             ROOT / 'tests' / 'gpu_cache_smoke.py',
@@ -43,8 +44,11 @@ SCRIPTS = {
     "visual": [ROOT / "tests" / "check_draw.py"],
     "performance": [ROOT / "tests" / "performance_acceptance.py",
                     ROOT / "tests" / "performance_edit_matrix.py"],
-    "viewport": [ROOT / "tests" / "viewport_smoke.py", ROOT / 'tests' / 'viewport_publication.py',
-                  ROOT / 'tests' / 'render_settings_smoke.py'],
+    "viewport": [ROOT / "tests" / "viewport_smoke.py", ROOT / 'tests' / 'cpu_viewport_smoke.py',
+                  ROOT / 'tests' / 'viewport_publication.py',
+                  ROOT / 'tests' / 'viewport_lifecycle_smoke.py',
+                  ROOT / 'tests' / 'render_settings_smoke.py',
+                  ROOT / 'tests' / 'viewport_walk_benchmark.py'],
     "package": [ROOT / "tests" / "package_smoke.py"],
     "project": [ROOT / 'tests' / 'perf_saved_scene.py',
                 ROOT / 'tests' / 'perf_saved_scene_cpu.py',
@@ -252,14 +256,18 @@ def run_blender(blender: Path, script: Path, out: Path, profile: Path,
     cmd = [str(blender)]
     if backend:
         cmd += ["--gpu-backend", backend]
-    windowed = script.name in {'viewport_smoke.py', 'viewport_publication.py', 'render_settings_smoke.py'}
+    windowed = script.name in {'viewport_smoke.py', 'cpu_viewport_smoke.py',
+                               'viewport_publication.py', 'render_settings_smoke.py',
+                               'viewport_lifecycle_smoke.py', 'viewport_walk_benchmark.py'}
     cmd += ([] if windowed else ['--background'])
     cmd += ["--factory-startup", "--python-exit-code", "1"]
     if blend is not None:
         cmd.append(str(blend))
     cmd += ['--python', str(script)]
     if windowed:
-        dimensions = (('1900', '1080') if script.name == 'viewport_publication.py' else
+        dimensions = (('1900', '1080') if script.name in {
+                            'viewport_publication.py', 'viewport_lifecycle_smoke.py',
+                            'viewport_walk_benchmark.py'} else
                       ('1100', '1000') if script.name == 'render_settings_smoke.py' else ('900', '680'))
         cmd += ['--window-geometry', '0', '0', *dimensions]
     options = process_group_options()
@@ -313,7 +321,9 @@ def run_blender(blender: Path, script: Path, out: Path, profile: Path,
             status, reason = 'failed', 'Input blend disappeared during this check'
     required_reports = {
         'viewport_smoke.py': 'viewport-smoke.json',
+        'cpu_viewport_smoke.py': 'cpu-viewport-smoke.json',
         'viewport_publication.py': 'viewport-publication.json',
+        'viewport_lifecycle_smoke.py': 'viewport-lifecycle-smoke.json',
         'render_settings_smoke.py': 'render-settings-smoke.json',
         'check_feature_contract.py': 'feature-contract.json',
         'shadow_batch_smoke.py': 'shadow-batch-smoke.json',
@@ -321,6 +331,7 @@ def run_blender(blender: Path, script: Path, out: Path, profile: Path,
         'cpu_cache_smoke.py': 'cpu-cache-smoke.json',
         'marker_grid_smoke.py': 'marker-grid-smoke.json',
         'gpu_visibility_runs_smoke.py': 'gpu-visibility-runs-smoke.json',
+        'gpu_mixed_instances_smoke.py': 'gpu-mixed-instances-smoke.json',
         'package_smoke.py': 'package-smoke.json',
         'performance_acceptance.py': 'performance-acceptance.json',
         'performance_edit_matrix.py': 'performance-edit-matrix.json',
@@ -337,8 +348,15 @@ def run_blender(blender: Path, script: Path, out: Path, profile: Path,
 def run_python_core(python_exe: Path, out: Path, timeout: int) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     junit = out / "pytest.xml"
-    cmd = [str(python_exe), "-m", "pytest", "-q", str(ROOT / "tests" / "test_core_contracts.py"),
-           str(ROOT / 'tests' / 'test_plane_keys.py'),
+    core_tests = [
+        ROOT / "tests" / "test_core_contracts.py",
+        ROOT / "tests" / "test_plane_keys.py",
+        ROOT / "tests" / "test_visibility_depth_buffer.py",
+        ROOT / "tests" / "test_raster_composite.py",
+        ROOT / "tests" / "test_ground_shadow_batch.py",
+    ]
+    cmd = [str(python_exe), "-m", "pytest", "-q",
+           *(str(path) for path in core_tests),
            f"--junitxml={junit}"]
     started = time.perf_counter()
     log_path = out / "stdout.log"

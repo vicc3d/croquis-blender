@@ -199,9 +199,14 @@ class CROQUIS_OT_style_save(bpy.types.Operator):
     bl_label = "Save as a style"
 
     name: StringProperty(name="Name")
+    scene_name: StringProperty(name="Scene", options={"HIDDEN"})
+
+    def _scene(self, context):
+        from . import props
+        return props.scene_for_context(context, self.scene_name)
 
     def invoke(self, context, _event):
-        s = context.scene.croquis
+        s = self._scene(context).croquis
         self.name = own_name(s.preset) or i18n.tr("My style")
         return context.window_manager.invoke_props_dialog(self)
 
@@ -211,7 +216,7 @@ class CROQUIS_OT_style_save(bpy.types.Operator):
         if not name:
             self.report({"WARNING"}, i18n.tr("Give the style a name"))
             return {"CANCELLED"}
-        s = context.scene.croquis
+        s = self._scene(context).croquis
         key = save_style(name, props.settings_dict(s), ops.last_layers())
         props.choose(s, key)
         self.report({"INFO"}, i18n.tr("Saved the style {name}", name=name))
@@ -222,17 +227,23 @@ class CROQUIS_OT_style_delete(bpy.types.Operator):
     """Delete this style of your own"""
     bl_idname = "croquis.style_delete"
     bl_label = "Delete the style"
+    scene_name: StringProperty(name="Scene", options={"HIDDEN"})
+
+    def _scene(self, context):
+        from . import props
+        return props.scene_for_context(context, self.scene_name)
 
     @classmethod
     def poll(cls, context):
-        return is_own(context.scene.croquis.preset)
+        from . import props
+        return is_own(props.scene_for_context(context).croquis.preset)
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
         from . import props
-        s = context.scene.croquis
+        s = self._scene(context).croquis
         name = own_name(s.preset)
         delete_style(s.preset)
         props.choose(s, matching(props.settings_dict(s), ""))

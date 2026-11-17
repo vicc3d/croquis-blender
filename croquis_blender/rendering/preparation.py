@@ -73,6 +73,7 @@ class GeometryPreparation:
         self._key_count = 0
         self._material_key = None
         self._material_resolution = False
+        self._material_face_candidates = None
         self.hits = self.misses = 0
 
     @staticmethod
@@ -89,6 +90,7 @@ class GeometryPreparation:
         # layout, so an LRU switch always starts with unknown material state.
         self._material_key = None
         self._material_resolution = False
+        self._material_face_candidates = None
 
     @staticmethod
     def _freeze(entry):
@@ -142,6 +144,7 @@ class GeometryPreparation:
         self._key_count = key_count
         self._material_key = None
         self._material_resolution = False
+        self._material_face_candidates = None
 
         size = self._entry_bytes(entry)
         if cacheable and size <= self.max_bytes and self.max_entries:
@@ -164,28 +167,51 @@ class GeometryPreparation:
         """
         if material_key is not None and material_key == self._material_key:
             return self._material_resolution
+        candidates = self.material_resolution_candidates(
+            colour, tone, material_key=material_key)
+        return bool(candidates.any())
+
+    def material_resolution_candidates(self, colour, tone, material_key=None):
+        """Return the conservative per-face set in ambiguous plane groups.
+
+        Every face in a rounded coplanar group is a candidate when material
+        marker/tone classes differ inside that group. The mask is cached with
+        the same material identity as :meth:`needs_material_resolution` and
+        is read-only so it can be shared by diagnostics and repair consumers.
+        """
+        if (material_key is not None and material_key == self._material_key
+                and self._material_face_candidates is not None):
+            return self._material_face_candidates
         if colour is None or tone is None or not len(colour):
-            return False
+            candidates = np.zeros(len(self.positive), dtype=bool)
+            candidates.setflags(write=False)
+            self._material_key = material_key
+            self._material_resolution = False
+            self._material_face_candidates = candidates
+            return candidates
         classes = np.where(tone < marker.DARK_TONE, 0,
                            np.where(tone < marker.MID_TONE, 1, 2))
         codes = ((colour + 1) * 3 + classes).astype(np.int16)
-        result = False
+        candidates = np.zeros(len(self.positive), dtype=bool)
         if codes.min() != codes.max():
             groups = np.minimum(self.positive, self.negative)
             minimum = np.full(self._key_count, 127, np.int16)
             maximum = np.full(self._key_count, -1, np.int16)
             np.minimum.at(minimum, groups, codes)
             np.maximum.at(maximum, groups, codes)
-            result = bool(np.any((maximum >= 0) & (minimum != maximum)))
-        self._material_key, self._material_resolution = material_key, result
-        return result
+            ambiguous_groups = (maximum >= 0) & (minimum != maximum)
+            candidates = ambiguous_groups[groups]
+        candidates.setflags(write=False)
+        self._material_key = material_key
+        self._material_resolution = bool(candidates.any())
+        self._material_face_candidates = candidates
+        return candidates
 
-    def face_values(self, index, triangles, camera, light):
-        """Same values, normals and plane ordering as marker.face_values."""
+    def face_tables(self, triangles, camera, light):
+        """Return per-face shade values, normals and plane IDs."""
         normals = self.normals.copy()
         if not len(normals):
-            return (np.full(index.shape, -1, np.int8), np.full(index.shape, -1, np.int64),
-                    normals, np.zeros(0, np.int64))
+            return np.zeros(0, np.int8), normals, np.zeros(0, np.int64)
         if camera.perspective:
             eye = camera.eye()
             sight = self.centres - np.array((eye.x(), eye.y(), eye.z()))
@@ -200,6 +226,14 @@ class GeometryPreparation:
         plane_of = rank[oriented]
         lit = normals @ light
         value = np.where(lit > .45, 0, np.where(lit > -.05, 1, 2)).astype(np.int8)
+        return value, normals, plane_of
+
+    def face_values(self, index, triangles, camera, light):
+        """Same pixel maps, normals and plane ordering as marker.face_values."""
+        value, normals, plane_of = self.face_tables(triangles, camera, light)
+        if not len(normals):
+            return (np.full(index.shape, -1, np.int8),
+                    np.full(index.shape, -1, np.int64), normals, plane_of)
         background = index < 0
         ix = np.where(background, 0, index)
         return (np.where(background, -1, value[ix]).astype(np.int8),

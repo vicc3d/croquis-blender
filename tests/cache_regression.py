@@ -671,5 +671,190 @@ for event_name, handler_list, args in lifecycle_events:
           f"{event_name}: retained snapshot asset stays immutable after cache reset")
     lifecycle_cache.clear()
 
+# A collection instance exposes evaluated mesh entries with per-entry world
+# matrices. Keep their local cores resident while preserving the same flattened
+# arrays as a cold world-space capture, including negative/nonuniform scale.
+instance_collection = bpy.data.collections.new("R6 local instance source")
+collection_source = bpy.data.objects.new("R6 shared source mesh", model.data)
+instance_collection.objects.link(collection_source)
+collection_source.location = (0.19, -0.28, 0.11)
+collection_instancer = bpy.data.objects.new("R6 collection placement", None)
+scene.collection.objects.link(collection_instancer)
+collection_instancer.instance_type = "COLLECTION"
+collection_instancer.instance_collection = instance_collection
+collection_instancer.location = (-3.2, 1.7, 0.6)
+collection_instancer.rotation_euler = (0.13, -0.21, 0.17)
+collection_instancer.scale = (-1.15, 0.72, 1.31)
+bpy.context.view_layer.update()
+depsgraph = bpy.context.evaluated_depsgraph_get()
+camera = sv.camera_from_object(camera_obj.evaluated_get(depsgraph), depsgraph, scene)
+source_data_id = int(model.data.as_pointer())
+collection_matrices = [
+    np.asarray(item.matrix_world, dtype=np.float64).copy()
+    for item in depsgraph.object_instances
+    if item.is_instance and item.object.type == "MESH"
+    and int(item.object.original.data.as_pointer()) == source_data_id
+]
+collection_target_matrix = collection_matrices[0] if len(collection_matrices) == 1 else None
+collection_cache = sv.GeometryCache()
+collection_view = sv.BlenderView(bpy.context, depsgraph, camera, cache=collection_cache)
+collection_rebuilt = sv.BlenderView(bpy.context, depsgraph, camera,
+                                    cache=sv.GeometryCache())
+check(len(collection_matrices) == 1,
+      "collection fixture contributes one evaluated mesh instance")
+check(compare_views("collection local instance", collection_view, collection_rebuilt),
+      "collection instance local capture equals a cold world-space rebuild")
+check(collection_view.gpu_local_complete
+      and len(collection_view.gpu_local_instances) == sum(
+          item.object.type == "MESH" for item in depsgraph.object_instances),
+      "collection mesh instance remains eligible for local GPU geometry")
+instance_record = None
+if collection_target_matrix is not None:
+    instance_record = next((item for item in collection_view.gpu_local_instances
+                            if np.array_equal(item.matrix, collection_target_matrix)), None)
+instance_order_matches = instance_record is not None
+if instance_record is not None:
+    first = instance_record.triangle_offset
+    last = first + len(instance_record.asset.triangles)
+    local_world_vertices = (instance_record.asset.vertices
+                            @ instance_record.matrix[:3, :3].T
+                            + instance_record.matrix[:3, 3])
+    instance_order_matches = np.array_equal(
+        collection_view._tris[first:last],
+        local_world_vertices[instance_record.asset.triangles])
+check(instance_order_matches,
+      "collection instance keeps face IDs aligned under negative/nonuniform scale")
+instance_asset_key = None if instance_record is None else instance_record.asset.key
+instance_core_reads = collection_cache.core_foreach_get_calls
+collection_instancer.location.x += 0.37
+bpy.context.view_layer.update()
+depsgraph = bpy.context.evaluated_depsgraph_get()
+camera = sv.camera_from_object(camera_obj.evaluated_get(depsgraph), depsgraph, scene)
+transformed_collection = sv.BlenderView(bpy.context, depsgraph, camera,
+                                        cache=collection_cache)
+transformed_collection_rebuilt = sv.BlenderView(
+    bpy.context, depsgraph, camera, cache=sv.GeometryCache())
+check(compare_views("collection instance transform", transformed_collection,
+                    transformed_collection_rebuilt),
+      "collection placement transform equals a cold world-space rebuild")
+check(transformed_collection.gpu_local_complete
+      and any(item.asset.key == instance_asset_key
+              for item in transformed_collection.gpu_local_instances)
+      and collection_cache.core_foreach_get_calls == instance_core_reads,
+      "collection placement edit reuses its immutable local mesh core")
+
+# One unsupported curve is materialized as its own world-space fallback asset;
+# it must not replace the local assets used by eligible mesh peers.
+local_keys_before_mixed = {
+    item.asset.key for item in transformed_collection.gpu_local_instances
+}
+fallback_curve = bpy.data.curves.new("R6 mixed fallback curve", "CURVE")
+fallback_curve.dimensions = "3D"
+fallback_spline = fallback_curve.splines.new("POLY")
+fallback_spline.points.add(1)
+fallback_spline.points[0].co = (-0.7, 0.0, 0.0, 1.0)
+fallback_spline.points[1].co = (0.7, 0.0, 0.2, 1.0)
+fallback_curve.bevel_depth = 0.075
+fallback_curve.bevel_resolution = 1
+fallback_object = bpy.data.objects.new("R6 ineligible mixed curve", fallback_curve)
+scene.collection.objects.link(fallback_object)
+fallback_object.location = (4.2, -0.8, 1.4)
+bpy.context.view_layer.update()
+depsgraph = bpy.context.evaluated_depsgraph_get()
+camera = sv.camera_from_object(camera_obj.evaluated_get(depsgraph), depsgraph, scene)
+mixed_cache = sv.GeometryCache()
+mixed_view = sv.BlenderView(bpy.context, depsgraph, camera, cache=mixed_cache)
+mixed_rebuilt = sv.BlenderView(bpy.context, depsgraph, camera, cache=sv.GeometryCache())
+check(compare_views("mixed eligible meshes and curve", mixed_view, mixed_rebuilt),
+      "mixed local/fallback capture equals a cold world-space rebuild")
+mixed_asset_keys = {item.asset.key for item in mixed_view.gpu_local_instances}
+mixed_fallbacks = [item for item in mixed_view.gpu_local_instances
+                   if np.array_equal(item.matrix, np.eye(4, dtype=np.float64))
+                   and item.asset.key not in local_keys_before_mixed]
+fallback_order_matches = bool(mixed_fallbacks)
+for fallback in mixed_fallbacks:
+    first = fallback.triangle_offset
+    last = first + len(fallback.asset.triangles)
+    fallback_world_triangles = fallback.asset.vertices[fallback.asset.triangles]
+    fallback_order_matches &= np.array_equal(mixed_view._tris[first:last],
+                                             fallback_world_triangles)
+check(mixed_view.gpu_local_complete
+      and local_keys_before_mixed.issubset(mixed_asset_keys)
+      and bool(mixed_view.snapshot.local_assets),
+      "one ineligible curve preserves the eligible scene's local mesh assets")
+check(fallback_order_matches,
+      "ineligible curve uses a per-object world fallback with aligned triangle IDs")
+check(mixed_view.snapshot.local_geometry_complete
+      and len(mixed_view.snapshot.instances) == len(mixed_view.gpu_local_instances),
+      "mixed snapshot marks every local and fallback asset as represented")
+mixed_cache.clear()
+
+# Geometry Nodes instances have one evaluated placement each. Keep their source
+# mesh local and prove its instance matrices map back to the flattened face-ID
+# ordering, alongside the collection and curve paths already in the scene.
+gn_source_collection = bpy.data.collections.new("R6 Geometry Nodes source")
+gn_prototype = bpy.data.objects.new("R6 Geometry Nodes prototype", model.data)
+gn_source_collection.objects.link(gn_prototype)
+gn_points_mesh = bpy.data.meshes.new("R6 Geometry Nodes point host")
+gn_instancer = bpy.data.objects.new("R6 Geometry Nodes placements", gn_points_mesh)
+scene.collection.objects.link(gn_instancer)
+gn_instancer.location = (-2.3, -3.4, 1.1)
+gn_instancer.rotation_euler = (0.1, 0.22, -0.08)
+gn_group = bpy.data.node_groups.new("R6 local source instances", "GeometryNodeTree")
+gn_group.interface.new_socket(name="Geometry", in_out="OUTPUT",
+                              socket_type="NodeSocketGeometry")
+gn_line = gn_group.nodes.new("GeometryNodeMeshLine")
+gn_line.inputs["Count"].default_value = 3
+gn_line.inputs["Offset"].default_value = (2.4, 0.0, 0.0)
+gn_info = gn_group.nodes.new("GeometryNodeObjectInfo")
+gn_info.inputs["Object"].default_value = gn_prototype
+if "As Instance" in gn_info.inputs:
+    gn_info.inputs["As Instance"].default_value = True
+gn_instances = gn_group.nodes.new("GeometryNodeInstanceOnPoints")
+gn_output = gn_group.nodes.new("NodeGroupOutput")
+gn_group.links.new(gn_line.outputs["Mesh"], gn_instances.inputs["Points"])
+gn_group.links.new(gn_info.outputs["Geometry"], gn_instances.inputs["Instance"])
+gn_group.links.new(gn_instances.outputs["Instances"], gn_output.inputs["Geometry"])
+gn_modifier = gn_instancer.modifiers.new("R6 Geometry Nodes instance modifier", "NODES")
+gn_modifier.node_group = gn_group
+bpy.context.view_layer.update()
+depsgraph = bpy.context.evaluated_depsgraph_get()
+camera = sv.camera_from_object(camera_obj.evaluated_get(depsgraph), depsgraph, scene)
+gn_prototype_id = int(gn_prototype.as_pointer())
+gn_matrices = [
+    np.asarray(item.matrix_world, dtype=np.float64).copy()
+    for item in depsgraph.object_instances
+    if item.is_instance and item.object.type == "MESH"
+    and int(item.object.original.as_pointer()) == gn_prototype_id
+]
+gn_cache = sv.GeometryCache()
+gn_view = sv.BlenderView(bpy.context, depsgraph, camera, cache=gn_cache)
+gn_rebuilt = sv.BlenderView(bpy.context, depsgraph, camera, cache=sv.GeometryCache())
+check(len(gn_matrices) == 3,
+      "Geometry Nodes fixture exposes three evaluated prototype instances")
+check(compare_views("Geometry Nodes local instances", gn_view, gn_rebuilt),
+      "Geometry Nodes instance capture equals a cold world-space rebuild")
+gn_records = [item for item in gn_view.gpu_local_instances
+              if len(item.asset.triangles)
+              and any(np.array_equal(item.matrix, matrix) for matrix in gn_matrices)]
+gn_order_matches = len(gn_records) == len(gn_matrices)
+for instance_record in gn_records:
+    first = instance_record.triangle_offset
+    last = first + len(instance_record.asset.triangles)
+    local_world_vertices = (instance_record.asset.vertices
+                            @ instance_record.matrix[:3, :3].T
+                            + instance_record.matrix[:3, 3])
+    expected_triangles = local_world_vertices[instance_record.asset.triangles]
+    actual_triangles = gn_view._tris[first:last]
+    gn_order_matches &= np.array_equal(actual_triangles, expected_triangles)
+check(gn_view.gpu_local_complete
+      and sum(len(item.asset.triangles) for item in gn_view.gpu_local_instances)
+          == len(gn_view),
+      "Geometry Nodes placements are represented without dropping other scene geometry")
+check(gn_order_matches,
+      "Geometry Nodes local instance matrices preserve flattened face-ID order")
+gn_cache.clear()
+collection_cache.clear()
+
 print("FAILURES:", len(failures))
 sys.exit(1 if failures else 0)

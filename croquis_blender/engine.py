@@ -1,4 +1,4 @@
-"""Opt-in Blender render engine using GPU depth/ID and shared CPU styling."""
+"""Croquis render engine with explicit CPU and hybrid processing modes."""
 from __future__ import annotations
 
 import time
@@ -10,14 +10,14 @@ import numpy as np
 
 from . import ops, props, scene_view as sv
 from .core import paper as pp
+from .rendering import create_renderer
 from .rendering.contracts import RenderRequest
-from .rendering.gpu.renderer import GpuRenderer
 from .rendering.gpu.present import ViewportPresenter
 
 _instances = weakref.WeakSet()
 _resources = weakref.WeakSet()
 _compatible_panels = []
-_MAX_STALE_VIEW_AGE_MS = 300.0
+_VIEW_CALLBACK_BUDGET_MS = 4.0
 
 
 class _Resources:
@@ -69,7 +69,9 @@ class _Resources:
         if self.job is not None:
             self.job.close()
             self.job = None
-        self.renderer.close()
+        if self.renderer is not None:
+            self.renderer.close()
+            self.renderer = None
         self.presenter.close()
         self.geometry.clear()
 
@@ -109,10 +111,10 @@ def _combined_rgba(layers):
 
 
 class CROQUIS_GPU(bpy.types.RenderEngine):
-    """GPU raster/compute with the shared Croquis drawing techniques."""
+    """Croquis F12 and Rendered viewport integration."""
 
     bl_idname = "CROQUIS_GPU"
-    bl_label = "Croquis GPU (experimental)"
+    bl_label = "Croquis"
     bl_use_preview = False
     # Native Material Preview must not start the Croquis drawing pipeline.
     bl_use_eevee_viewport = True
@@ -121,7 +123,8 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._renderer = GpuRenderer()
+        self._renderer = None
+        self._processing_mode = None
         self._geometry_cache = sv.GeometryCache()
         self._resources = _Resources(self._renderer, self._geometry_cache)
         self._view_dirty = True
@@ -141,7 +144,8 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
         self._closed = False
         self._frame_count = 0
         self._generation = 0
-        self._max_step_ms = 0.0
+        self._max_callback_ms = 0.0
+        self._mode_error = None
         _instances.add(self)
 
     def close(self):
@@ -181,6 +185,36 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
     def _settings(self, scene):
         return props.settings_dict(scene.croquis)
 
+    def _ensure_renderer(self, mode):
+        """Switch processing backends without retaining stale frames or jobs."""
+        if self._processing_mode == mode and self._renderer is not None:
+            return self._renderer
+        if self._job is not None:
+            self._job.close()
+            self._job = None
+        self._resources.job = None
+        self._job_key = self._job_generation = None
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
+            self._resources.renderer = None
+        self._processing_mode = mode
+        self._view_texture = None
+        self._view_key = None
+        self._view_dirty = True
+        self._generation += 1
+        self._renderer = create_renderer(mode)
+        self._resources.renderer = self._renderer
+        self._mode_error = None
+        return self._renderer
+
+    def _record_view_callback_time(self, started):
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        self._max_callback_ms = max(self._max_callback_ms, elapsed_ms)
+        self._view_metrics["callback_ms"] = elapsed_ms
+        self._view_metrics["callback_budget_ms"] = _VIEW_CALLBACK_BUDGET_MS
+        self._view_metrics["callback_budget_met"] = elapsed_ms <= _VIEW_CALLBACK_BUDGET_MS
+
     @staticmethod
     def _camera_frame_rect(region_3d, camera, scene):
         """Camera-frame bounds in viewport NDC, including camera-view zoom/pan."""
@@ -203,7 +237,7 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
 
     def _make_layers(self, scene, depsgraph, camera, width, purpose):
         if camera is None:
-            raise ValueError("Croquis GPU requires a camera")
+            raise ValueError("Croquis requires a camera")
         camera_eval = camera.evaluated_get(depsgraph)
         camera_data = sv.camera_from_object(camera_eval, depsgraph, scene)
         viewport = sv.BlenderView(SimpleNamespace(scene=scene), depsgraph, camera_data,
@@ -225,6 +259,7 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
         width, height = max(1, int(self.resolution_x)), max(1, int(self.resolution_y))
         result = None
         try:
+            renderer = self._ensure_renderer(scene.croquis.processing_mode)
             layers = self._make_layers(scene, depsgraph, camera, width, "final")
             rgba = _combined_rgba(layers)
             if rgba.shape[:2] != (height, width):
@@ -235,9 +270,11 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
             rgba[:, :, :3] *= rgba[:, :, 3:4]
             result = self.begin_result(0, 0, width, height)
             result.layers[0].passes["Combined"].rect.foreach_set(rgba.reshape(-1))
-            self.update_stats("Croquis GPU", "GPU depth/ID + shared CPU techniques")
+            backend_label = ("CPU" if renderer.backend == "cpu"
+                             else "CPU + GPU (hybrid)")
+            self.update_stats("Croquis", backend_label)
         except Exception as exc:
-            self.report({"ERROR"}, f"Croquis GPU render failed: {exc}")
+            self.report({"ERROR"}, f"Croquis render failed: {exc}")
             raise
         finally:
             if result is not None:
@@ -251,7 +288,19 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
         region, area = context.region, context.area
         if not region or not area or not context.space_data:
             return
+        if self._closed or self._resources.closed:
+            return
+        view_draw_started = time.perf_counter()
         scene = context.scene
+        try:
+            renderer = self._ensure_renderer(scene.croquis.processing_mode)
+        except Exception as exc:
+            message = f"Croquis {scene.croquis.processing_mode} renderer unavailable: {exc}"
+            if message != self._mode_error:
+                self.report({"ERROR"}, message)
+                self._mode_error = message
+            self._view_texture = None
+            return
         settings = self._settings(scene)
         source = scene.croquis.source
         rv3d = context.space_data.region_3d
@@ -268,9 +317,8 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
             camera = sv.camera_from_view(region, rv3d)
         key = (self._camera_key(camera), region.width, region.height,
                scene.frame_current, scene.render.film_transparent,
-               source, tuple(sorted(settings.items())), camera_frame_mode)
-        if self._closed or self._resources.closed:
-            return
+               source, tuple(sorted(settings.items())),
+               scene.croquis.processing_mode, camera_frame_mode)
         previous_frame_mode = (
             self._view_key[-1]
             if self._view_key and isinstance(self._view_key[-1], bool) else None)
@@ -322,7 +370,7 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
                                         transparent=scene.render.film_transparent,
                                         purpose="viewport", generation=self._generation,
                                         settings=settings)
-                    self._job = self._renderer.render_steps(viewport, request, settings)
+                    self._job = renderer.render_steps(viewport, request, settings)
                     self._resources.job = self._job
                     self._job_key = key
                     self._job_generation = self._generation
@@ -330,70 +378,91 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
                     self._job_aspect = camera.aspect
                     self._view_dirty = False
                     self._view_metrics = {"stage": "starting"}
-                step_started = time.perf_counter()
+                advance_started = time.perf_counter()
                 try:
-                    stage = next(self._job)
-                    self._view_metrics['stage'] = stage
-                except StopIteration as completed:
-                    layers, passes, metrics = completed.value
-                    job_key = self._job_key
-                    job_generation = self._job_generation
-                    age_ms = (time.monotonic() - self._job_started_at) * 1000.0
-                    stale = (key != job_key or self._generation != job_generation)
-                    job_mode_changed = (
-                        bool(job_key[-1]) != camera_frame_mode
-                        if job_key and isinstance(job_key[-1], bool) else False)
-                    publish = (not job_mode_changed
-                               and (not stale or age_ms <= _MAX_STALE_VIEW_AGE_MS))
-                    if not publish:
-                        self._discarded_stale_frames += 1
-                        self._view_dirty = True
-                        self._view_metrics = {
-                            "stage": "stale_frame_discarded",
-                            "frame_age_ms": age_ms,
-                            "discarded_stale_frames": self._discarded_stale_frames,
-                            "passes": passes,
-                        }
-                    else:
-                        self._view_texture = layers.gpu_texture
-                        self._view_aspect = self._job_aspect
-                        self._published_stale_frames += int(stale)
-                        self._view_metrics = {
-                            "passes": passes, **metrics,
-                            "frame_age_ms": age_ms,
-                            "discarded_stale_frames": self._discarded_stale_frames,
-                            "published_stale_frames": self._published_stale_frames,
-                            "stale_frame_published": stale,
-                            "max_stale_frame_age_ms": _MAX_STALE_VIEW_AGE_MS,
-                        }
-                        self._view_key = job_key
-                        self._view_dirty = stale
-                        self._last_view_render = time.monotonic()
-                        self._frame_count += 1
-                    self._job = None
-                    self._resources.job = None
-                    self._job_key = None
-                    self._job_generation = None
-                    if stale:
-                        # Show a recent complete frame while immediately
-                        # scheduling the latest viewport state.
-                        self._resources.request_redraw(self)
-                self._max_step_ms = max(self._max_step_ms,
-                                        (time.perf_counter() - step_started) * 1000)
+                    while self._job is not None:
+                        try:
+                            stage = next(self._job)
+                            self._view_metrics['stage'] = stage
+                        except StopIteration as completed:
+                            layers, passes, metrics = completed.value
+                            job_key = self._job_key
+                            job_generation = self._job_generation
+                            age_ms = (time.monotonic() - self._job_started_at) * 1000.0
+                            stale = (key != job_key or self._generation != job_generation)
+                            job_mode_changed = (
+                                bool(job_key[-1]) != camera_frame_mode
+                                if job_key and isinstance(job_key[-1], bool) else False)
+                            if job_mode_changed:
+                                # Camera-frame and free-view images cannot be
+                                # substituted for each other. All other complete
+                                # frames publish, even when input updates have
+                                # superseded them, so continuous motion progresses.
+                                self._discarded_stale_frames += 1
+                                self._view_dirty = True
+                                self._view_metrics = {
+                                    "stage": "frame_domain_changed_discarded",
+                                    "frame_age_ms": age_ms,
+                                    "discarded_stale_frames": self._discarded_stale_frames,
+                                    "passes": passes,
+                                }
+                            else:
+                                texture = getattr(layers, "gpu_texture", None)
+                                if texture is None:
+                                    texture = self._resources.presenter.texture_from_rgba(
+                                        _combined_rgba(layers))
+                                self._view_texture = texture
+                                self._view_aspect = self._job_aspect
+                                self._published_stale_frames += int(stale)
+                                self._view_metrics = {
+                                    "passes": passes, **metrics,
+                                    "frame_age_ms": age_ms,
+                                    "frame_age_basis": "job_start_to_publication",
+                                    "discarded_stale_frames": self._discarded_stale_frames,
+                                    "published_stale_frames": self._published_stale_frames,
+                                    "stale_frame_published": stale,
+                                    "stale_frame_policy": "publish_complete_then_schedule_latest",
+                                }
+                                self._view_key = job_key
+                                self._view_dirty = stale
+                                self._last_view_render = time.monotonic()
+                                self._frame_count += 1
+                            self._job = None
+                            self._resources.job = None
+                            self._job_key = None
+                            self._job_generation = None
+                            if stale:
+                                # Publish this complete snapshot, then render the
+                                # newest requested state on the next callback.
+                                self._resources.request_redraw(self)
+                            break
+                        if ((time.perf_counter() - advance_started) * 1000.0
+                                >= _VIEW_CALLBACK_BUDGET_MS):
+                            break
+                except Exception as exc:
+                    if self._job is not None:
+                        self._job.close()
+                        self._job = None
+                        self._resources.job = None
+                    self.report({"ERROR"}, f"Croquis viewport failed: {exc}")
+                    return
                 if self._job is not None:
                     self._resources.request_redraw(self)
             except Exception as exc:
                 if self._job is not None:
                     self._job.close()
                     self._job = None
-                self.report({"ERROR"}, f"Croquis GPU viewport failed: {exc}")
+                    self._resources.job = None
+                self.report({"ERROR"}, f"Croquis viewport failed: {exc}")
                 return
         if self._view_texture is None:
+            self._record_view_callback_time(view_draw_started)
             return
         self._resources.presenter.draw(
             self._view_texture, scene, image_aspect=self._view_aspect,
             viewport_aspect=region.width / max(1, region.height),
             image_rect=image_rect)
+        self._record_view_callback_time(view_draw_started)
 
 
 classes = (CROQUIS_GPU,)

@@ -56,10 +56,12 @@ bpy.ops.object.light_add(type="SUN", rotation=(math.radians(40), math.radians(20
 scene.render.resolution_x, scene.render.resolution_y = 1600, 1000
 
 s = scene.croquis
+s.processing_mode = "cpu"
 for style in ("colour_marker", "watercolour", "hatched"):
     s.preset = style
     t = time.perf_counter()
     layers, secs = ops.draw(bpy.context, width=1600)
+    check(ops.last_backend() == "cpu", f"{style}: draw follows CPU processing mode")
     img = ops.to_image(layers, f"croquis-{style}")
     img.filepath_raw = str(out / f"blender-{style}.png")
     img.file_format = "PNG"

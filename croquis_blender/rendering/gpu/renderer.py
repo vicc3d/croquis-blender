@@ -16,6 +16,7 @@ from .strokes import GpuStrokePass
 from .visibility import GpuVisibilityPass
 from .shadow import GpuShadowPass
 from .face_maps import GpuFaceMapPass
+from .face_moments import GpuFaceMomentsPass
 
 
 _SIMPLIFIED_CACHE_MAX_ENTRIES = 4
@@ -48,6 +49,7 @@ class GpuRenderer:
         self.stroke_pass = GpuStrokePass()
         self.shadow_pass = GpuShadowPass()
         self.face_map_pass = GpuFaceMapPass()
+        self.face_moments_pass = GpuFaceMomentsPass()
         self.shadow_depth_metrics = []
         self.preparation = GeometryPreparation()
         self.fields = FrameFields()
@@ -72,6 +74,7 @@ class GpuRenderer:
         self.stroke_pass.close()
         self.shadow_pass.close()
         self.face_map_pass.close()
+        self.face_moments_pass.close()
         self.shadow_depth_metrics.clear()
         self.preparation.clear()
         self.fields.clear()
@@ -95,21 +98,40 @@ class GpuRenderer:
         self.visibility_pass.dispatches = 0
         self.visibility_pass.upload_bytes = 0
         self.visibility_pass.readback_bytes = 0
+        self.visibility_pass.run_dispatches = 0
+        self.visibility_pass.run_upload_bytes = 0
+        self.visibility_pass.run_readback_bytes = 0
+        self.visibility_pass.run_uncompacted_readback_bytes = 0
+        self.visibility_pass.run_compact_records = 0
+        self.visibility_pass.run_sample_count = 0
+        self.visibility_pass.run_fallbacks = 0
+        self.visibility_pass.run_last_ms = 0.0
+        self.visibility_pass.run_total_ms = 0.0
+        self.visibility_pass.run_edge_dispatches = 0
+        self.visibility_pass.run_edge_upload_bytes = 0
+        self.visibility_pass.run_depth_upload_bytes = 0
+        self.visibility_pass.run_full_sample_upload_bytes = 0
         self.shadow_depth_metrics = []
         self.face_map_pass.last_metrics = {}
+        self.face_moments_pass.last_metrics = {}
+        angle_reduction_metrics = {}
         self.watercolour_deferred = False
         self._simplified_frame_hits = 0
         self._simplified_frame_misses = 0
         line_cache_frame = {"hits": 0, "misses": 0}
         s = presets.clean(settings)
+        marker_style = presets.marker_style(s)
         width, height = drawing.drawing_size(viewport.camera, request.width)
         geometry_key = getattr(viewport, 'geometry_key', None)
         local_instances = (getattr(viewport, 'gpu_local_instances', None)
                            if getattr(viewport, 'gpu_local_complete', False) else None)
         def view_depth_provider(triangles, matrix, w, h, perspective):
-            return self.depth_pass.render(triangles, matrix, w, h, perspective,
-                                          geometry_key=geometry_key,
-                                          local_instances=local_instances)
+            result = self.depth_pass.render(triangles, matrix, w, h, perspective,
+                                            geometry_key=geometry_key,
+                                            local_instances=local_instances)
+            self.visibility_pass.depth_texture = self.depth_pass.texture
+            self.visibility_pass.depth_id_texture = self.depth_pass.id_texture
+            return result
         view_key = (geometry_key, width, height, tuple(drawing.vis.clip_matrix(viewport.camera).reshape(-1)))
         reused_view = geometry_key is not None and view_key == self._view_key
         if reused_view:
@@ -117,7 +139,8 @@ class GpuRenderer:
             view.camera, view.scene = viewport.camera, viewport.scene
             view.tris, view.colour, view.tone = viewport.croquis_colours
             view.depth_metrics = {**view.depth_metrics, 'cache_hit': True,
-                                  'total_ms': 0.0, 'upload_bytes': 0, 'readback_bytes': 0}
+                                  'total_ms': 0.0, 'upload_bytes': 0, 'readback_bytes': 0,
+                                  'triangle_id_repair_upload_bytes': 0}
         else:
             view = drawing.View(viewport, width, height,
                             depth_provider=view_depth_provider,
@@ -131,22 +154,83 @@ class GpuRenderer:
         exact_material_ids = self.preparation.needs_material_resolution(
             view.colour, view.tone, getattr(viewport, 'material_key', None))
         material_resolution_ms = 0.0
-        if exact_material_ids and not getattr(view, '_exact_material_ids', False):
-            resolved_started = time.perf_counter()
-            _q_reference, view.index = drawing.vis.depth_buffer(
-                view.tris, view.M, view.bw, view.bh, bool(view.camera.perspective))
-            view._exact_material_ids = True
-            self._construction_cache.clear()
-            material_resolution_ms = (time.perf_counter() - resolved_started) * 1000
+        material_id_repair_upload_bytes = 0
+        material_id_repair_metrics = {
+            'strategy': 'not_required', 'changed_pixels': 0,
+            'candidate_pixels': 0, 'upload_bytes': 0,
+            'full_upload_bytes': 0, 'fallback_reason': None,
+            'candidate_face_count': 0, 'candidate_face_fraction': 0.0,
+        }
+        candidate_faces = self.preparation.material_resolution_candidates(
+            view.colour, view.tone, getattr(viewport, 'material_key', None))
+        candidate_face_count = int(candidate_faces.sum())
+        candidate_face_fraction = (candidate_face_count / len(candidate_faces)
+                                   if len(candidate_faces) else 0.0)
+        if exact_material_ids:
+            material_id_repair_metrics.update({
+                'candidate_face_count': candidate_face_count,
+                'candidate_face_fraction': float(candidate_face_fraction),
+            })
+            if getattr(view, '_exact_material_ids', False):
+                material_id_repair_metrics.update({
+                    'strategy': 'cached_reference_ids',
+                })
+            else:
+                resolved_started = time.perf_counter()
+                gpu_index = np.asarray(view.index, dtype=np.int64)
+                _q_reference, reference_index = drawing.vis.depth_buffer(
+                    view.tris, view.M, view.bw, view.bh,
+                    bool(view.camera.perspective))
+                view.index = reference_index
+                view._exact_material_ids = True
+                if self.depth_pass.upload_reference_id_candidates(
+                        reference_index, gpu_index, candidate_faces):
+                    self.visibility_pass.depth_id_texture = self.depth_pass.id_texture
+                    material_id_repair_metrics.update(
+                        self.depth_pass.last_id_repair_metrics)
+                    material_id_repair_upload_bytes = int(
+                        material_id_repair_metrics.get('upload_bytes', 0))
+                    view.depth_metrics = {
+                        **view.depth_metrics,
+                        'triangle_id_repair_upload_bytes':
+                            material_id_repair_upload_bytes,
+                        'triangle_id_repair':
+                            material_id_repair_metrics['strategy'],
+                        'triangle_id_repair_changed_pixels':
+                            material_id_repair_metrics['changed_pixels'],
+                        'triangle_id_repair_candidate_pixels':
+                            material_id_repair_metrics['candidate_pixels'],
+                        'triangle_id_repair_fallback_reason':
+                            material_id_repair_metrics['fallback_reason'],
+                    }
+                else:
+                    material_id_repair_metrics.update({
+                        'strategy': 'cpu_reference_only_no_r32ui',
+                        'fallback_reason': 'resident_id_texture_unavailable',
+                    })
+                self._construction_cache.clear()
+                material_resolution_ms = (
+                    time.perf_counter() - resolved_started) * 1000
+        defer_face_maps = (
+            marker_style.enabled and not marker_style.hatching
+            and marker_style.medium == "marker"
+            and self.depth_pass.id_texture is not None)
         self.shadow_pass.preparation = self.preparation
         face_tables = {}
 
         def face_values_provider(index, triangles, camera, light):
-            result = self.preparation.face_values(index, triangles, camera, light)
+            if defer_face_maps:
+                face_values, normals, plane_of = self.preparation.face_tables(
+                    triangles, camera, light)
+                result = (None, None, normals, plane_of)
+                face_tables["values"] = np.asarray(face_values, dtype=np.float32)
+            else:
+                result = self.preparation.face_values(index, triangles, camera, light)
+                normals, plane_of = result[2], result[3]
+                lit = normals @ np.asarray(light, dtype=np.float64)
+                face_tables["values"] = np.where(lit > .45, 0,
+                                                 np.where(lit > -.05, 1, 2)).astype(np.float32)
             normals, plane_of = result[2], result[3]
-            lit = normals @ np.asarray(light, dtype=np.float64)
-            face_tables["values"] = np.where(lit > .45, 0,
-                                             np.where(lit > -.05, 1, 2)).astype(np.float32)
             face_tables["planes"] = np.asarray(plane_of, dtype=np.float32)
             material_tables = getattr(viewport, "croquis_colours", None)
             if material_tables is not None and len(material_tables) >= 3:
@@ -155,35 +239,65 @@ class GpuRenderer:
             else:
                 face_tables["colours"] = face_tables["tones"] = None
             return result
+
+        def long_axis_angles_provider(angle_view, plane_of, angles):
+            id_texture = self.depth_pass.id_texture
+            if defer_face_maps and id_texture is not None:
+                moments = self.face_moments_pass.render(
+                    id_texture, plane_of, len(angles))
+                angle_reduction_metrics.update(self.face_moments_pass.last_metrics)
+                angle_reduction_metrics["backend"] = "gpu_integer_moments"
+                return marker_core.long_axis_angles_from_moments(moments, angles)
+            angle_reduction_metrics.update({
+                "backend": "cpu_reference", "dispatches": 0,
+                "pixel_id_upload_bytes": 0, "cpu_fallback": True})
+            return marker_core.long_axis_angles_from_face_ids(
+                angle_view.index, plane_of, angles)
         preparation_ms = (time.perf_counter() - preparation_started) * 1000.0
         yield 'geometry_preparation'
 
         def fill_provider(fill_view, marker, maps, fade):
             resident_maps = None
             resident_eligible = (
-                not marker.shadows and not marker.hatching
+                not marker.hatching
                 and marker.medium == "marker" and len(fill_view.tris) > 0
-                and marker_core.colour_mode(marker) != "contrast"
-                and self.depth_pass.texture is not None
-                and bool(face_tables.get("values") is not None)
-                and not getattr(fill_view, "_exact_material_ids", False))
+                and self.depth_pass.id_texture is not None
+                and bool(face_tables.get("values") is not None))
             if resident_eligible:
+                face_planes = np.asarray(face_tables["planes"], dtype=np.float32)
                 resident_maps = self.face_map_pass.render(
-                    self.depth_pass.texture, face_tables["values"], face_tables["planes"],
-                    face_tables.get("colours"), face_tables.get("tones"))
+                    self.depth_pass.id_texture, face_tables["values"], face_planes,
+                    face_tables.get("colours"), face_tables.get("tones"),
+                    shadow_flags=maps.get("resident_shadow_flags"),
+                    ground_plane_id=(int(face_planes.max()) + 1
+                                     if maps.get("resident_shadow_flags") is not None
+                                     else -1))
             texture = self.paint_pass.render(
                 maps["values"], plane=maps["plane"], angles=maps["angles"],
                 jitter=maps["jitter"], colour=maps["colour"], tone=maps["tone"],
                 style=marker, scale=fill_view.bh / 1000.0, fade=fade,
-                medium=marker.medium, resident_maps=resident_maps)
+                medium=marker.medium, resident_maps=resident_maps,
+                resident_colour_available=face_tables.get("colours") is not None,
+                resident_tone_available=face_tables.get("tones") is not None)
             return texture
 
         def shadow_depth_provider(triangles, matrix, width, height, perspective):
             result = self.shadow_depth_pass.render(triangles, matrix, width, height, perspective,
                                                    geometry_key=geometry_key,
-                                                   local_instances=local_instances)
+                                                   local_instances=local_instances,
+                                                   readback=False)
             self.shadow_pass.shadow_texture = self.shadow_depth_pass.texture
+            self.shadow_pass.shadow_id_texture = self.shadow_depth_pass.id_texture
             self.shadow_depth_metrics.append(result[2])
+            return result
+
+        def shadow_sample_provider(shadow_view, normals, light, pack):
+            result = self.shadow_pass.render(
+                shadow_view, normals, light, pack,
+                view_id_texture=(self.depth_pass.id_texture if defer_face_maps else None),
+                return_texture=defer_face_maps)
+            if defer_face_maps:
+                return {"resident_shadow_flags": result}
             return result
 
         def line_strokes_provider(segs, kinds, style, height, weight):
@@ -251,22 +365,23 @@ class GpuRenderer:
 
         layers = yield from drawing.render_steps(
             viewport, presets.line_style(s), request.width, view=view,
-            marker=presets.marker_style(s),
+            marker=marker_style,
             composition=presets.composition(s), paper_kind=s["paper"],
             paper_image=s.get("paper_image", ""),
             transparent=request.transparent, opacity=s.get("opacity", 0) / 100.0,
             providers=drawing.RenderProviders(
                 fill=fill_provider,
                 shadow_depth=shadow_depth_provider,
-                shadow_sample=self.shadow_pass.render,
+                shadow_sample=shadow_sample_provider,
                 face_values=face_values_provider,
+                long_axis_angles=long_axis_angles_provider,
                 paper=self.fields.paper, fade=self.fields.fade,
                 line_strokes=line_strokes_provider,
                 construction_strokes=construction_provider,
                 simplify=simplify_provider,
                 subject_mask=lambda indices, triangles: compose.subject_mask(
                     indices, triangles, normals=self.preparation.normals)))
-        if geometry_key is not None and not presets.marker_style(s).hatching:
+        if geometry_key is not None and not marker_style.hatching:
             layers.stroke_cache_key = (view_key, tuple(vars(presets.line_style(s)).items()),
                                        s['construction'], s['ground'])
         stroke_texture = self.stroke_pass.render(layers)
@@ -279,13 +394,14 @@ class GpuRenderer:
             self.paint_pass.last_diagnostics.get("resident_map_readback_bytes") == 0
             and self.paint_pass.last_diagnostics.get("resident_map_binding_bytes", 0) > 0)
         passes = {"depth": "gpu_raster", "triangle_id_raster": "gpu_raster",
-                  "triangle_id": ('cpu_reference_cached_by_view' if reference_ids else 'gpu_raster'),
+                  "triangle_id": ('cpu_reference_cached_by_view_uploaded_to_r32ui'
+                                   if reference_ids else 'gpu_raster'),
                   "material_surface_resolution": ('cpu_reference_cached_by_view'
                       if reference_ids else 'gpu_triangle_id'),
                   "edge_sample_visibility": "gpu_compute",
                   "edge_clipping_runs_outlines": "cpu_legacy",
                   "face_value_plane_angle_maps": (
-                      "gpu_face_value_plane_maps_cpu_angles"
+                      "gpu_resident_face_value_colour_tone_cpu_plane_angles"
                       if resident_face_maps_used else "cpu_legacy"),
                   "shadow_depth_map": ("gpu_raster"
                                        if self.shadow_depth_metrics else "cpu_legacy"),
@@ -311,14 +427,37 @@ class GpuRenderer:
                                 "simplification_cache_misses": self._simplified_frame_misses,
                                 "view_cache_hit": reused_view,
                                 "material_surface_resolution_ms": material_resolution_ms,
+                                "material_id_repair_upload_bytes": int(
+                                    material_id_repair_upload_bytes),
+                                "material_id_repair": material_id_repair_metrics,
                                 "total_ms": total_ms,
                                 "visibility_dispatches": self.visibility_pass.dispatches,
                                 "visibility_upload_bytes": self.visibility_pass.upload_bytes,
                                 "visibility_readback_bytes": self.visibility_pass.readback_bytes,
+                                "visible_runs": {
+                                    "dispatches": self.visibility_pass.run_dispatches,
+                                    "samples": self.visibility_pass.run_sample_count,
+                                    "compact_records": self.visibility_pass.run_compact_records,
+                                    "upload_bytes": self.visibility_pass.run_upload_bytes,
+                                    "readback_bytes": self.visibility_pass.run_readback_bytes,
+                                    "uncompacted_readback_bytes":
+                                        self.visibility_pass.run_uncompacted_readback_bytes,
+                                    "edge_dispatches": self.visibility_pass.run_edge_dispatches,
+                                    "edge_upload_bytes": self.visibility_pass.run_edge_upload_bytes,
+                                    "depth_upload_bytes": self.visibility_pass.run_depth_upload_bytes,
+                                    "legacy_full_sample_upload_bytes":
+                                        self.visibility_pass.run_full_sample_upload_bytes,
+                                    "fallbacks": self.visibility_pass.run_fallbacks,
+                                    "last_ms": self.visibility_pass.run_last_ms,
+                                    "total_ms": self.visibility_pass.run_total_ms,
+                                },
                                 "shadow_depth_passes": list(self.shadow_depth_metrics),
                                 "shadow_sampling": self.shadow_pass.last_metrics,
                                 "face_maps": dict(self.face_map_pass.last_metrics),
+                                "long_axis_reduction": dict(angle_reduction_metrics),
                                 "resident_face_maps_used": resident_face_maps_used,
+                                "cpu_face_maps_deferred": bool(
+                                    defer_face_maps and resident_face_maps_used),
                                 "watercolour_deferred": self.watercolour_deferred,
                                 "stroke_rasterization": self.stroke_pass.last_metrics,
                                 "cpu_fallback": False,

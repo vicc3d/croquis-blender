@@ -118,3 +118,14 @@ class CpuRenderer:
                             "ground_caster_hull_cache_hit": self._ground_caster_hull_cache_hit,
                             "paper_cache_hit": self._paper_cache_hit,
                         }
+
+    def render_steps(self, viewport, request, settings):
+        """Expose the CPU render as one cancellable engine job.
+
+        The current drawing core is synchronous, so cancellation can stop the
+        job before calculation starts but cannot interrupt a core pass once it
+        has begun. The engine can still use the same advance/complete contract
+        as the hybrid renderer.
+        """
+        yield "cpu_reference_render"
+        return self.render(viewport, request, settings)

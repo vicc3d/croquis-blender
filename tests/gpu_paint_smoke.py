@@ -34,6 +34,35 @@ try:
     from croquis_blender.core.ink import paint as cpu_paint
     from croquis_blender.core.marker import MarkerStyle, paint as cpu_marker_paint
     from croquis_blender.rendering.gpu.paint import GpuPaintPass
+    from croquis_blender.rendering.gpu import paint as paint_module
+
+    class _ZeroInitializedNumpy:
+        """Reference the previous buffer setup while keeping NumPy otherwise intact."""
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        @staticmethod
+        def empty(*args, **kwargs):
+            return np.zeros(*args, **kwargs)
+
+    zero_init_cases = {}
+
+    def compare_zero_init_reference(name, render_again, optimized_pixels):
+        original_numpy = paint_module.np
+        try:
+            paint_module.np = _ZeroInitializedNumpy()
+            reference_texture = render_again()
+            reference_pixels = paint_pass.readback(reference_texture)
+        finally:
+            paint_module.np = original_numpy
+        exact = bool(np.array_equal(optimized_pixels, reference_pixels))
+        zero_init_cases[name] = {
+            "exact_rgba_match": exact,
+            "sha256": __import__("hashlib").sha256(
+                np.ascontiguousarray(optimized_pixels).tobytes()).hexdigest(),
+        }
+        if not exact:
+            raise AssertionError(f"{name}: uninitialized and zero-initialized buffers differ")
 
     height, width = 48, 64
     values = np.zeros((height, width), dtype=np.int16)
@@ -53,8 +82,18 @@ try:
     stage = "gpu_shader_compile_dispatch_draw"
     texture = paint_pass.render(values, plane=plane, angles=angles, tone=tone,
                                 style=style, scale=1.0, medium="ink")
+    expected_initialization_bytes = width * height * 4 * np.dtype(np.float32).itemsize
+    if (paint_pass.last_diagnostics.get("buffer_initialization_upload_bytes")
+            != expected_initialization_bytes
+            or paint_pass.last_diagnostics.get("cpu_zero_init_bytes_avoided")
+            != expected_initialization_bytes):
+        raise AssertionError("paint output-buffer initialization metrics are inconsistent")
     stage = "gpu_texture_readback"
     actual_rgba = paint_pass.readback(texture)
+    compare_zero_init_reference(
+        "ink_contrast", lambda: paint_pass.render(
+            values, plane=plane, angles=angles, tone=tone, style=style,
+            scale=1.0, medium="ink"), actual_rgba)
     actual = actual_rgba[:, :, :3]
     delta = np.abs(actual.astype(np.float64) - expected)
     max_error = float(delta.max())
@@ -110,8 +149,19 @@ try:
         texture_out = paint_pass.render(marker_values, plane=marker_plane, angles=marker_angles,
                                         jitter=marker_jitter, colour=colour_input, tone=tone_input,
                                         style=style, scale=1.0, medium="marker")
+        expected_init_bytes = width * height * 4 * np.dtype(np.float32).itemsize
+        if (paint_pass.last_diagnostics.get("buffer_initialization_upload_bytes")
+                != expected_init_bytes
+                or paint_pass.last_diagnostics.get("cpu_zero_init_bytes_avoided")
+                != expected_init_bytes):
+            raise AssertionError(f"{case_name}: output-buffer initialization accounting mismatch")
         stage = f"{case_name}_texture_readback"
         rgba = paint_pass.readback(texture_out)
+        compare_zero_init_reference(
+            case_name, lambda: paint_pass.render(
+                marker_values, plane=marker_plane, angles=marker_angles,
+                jitter=marker_jitter, colour=colour_input, tone=tone_input,
+                style=style, scale=1.0, medium="marker"), rgba)
         stage = f"{case_name}_cpu_gpu_math_compare"
         difference = np.abs(rgba[:, :, :3].astype(np.float64) - cpu_rgb)
         case_max = float(difference.max())
@@ -144,6 +194,11 @@ try:
     compare_marker_case("marker_colour_ids_tone_negative_background",
                         MarkerStyle(colour_mode="colour", offset=2, width=6, strength=1.0),
                         marker_colour, marker_tone)
+    result["zero_initialization_ab"] = {
+        "reference": "pre-optimization zero-filled NumPy output/scratch buffers",
+        "cases": zero_init_cases,
+        "all_rgba_exact": all(case["exact_rgba_match"] for case in zero_init_cases.values()),
+    }
     result["status"] = "passed"
     result["passes"] = {"ink_and_marker_compute": "gpu_compute", "cpu_reference": "core.ink.paint + core.marker.paint"}
     result["cases"] = paint_cases
