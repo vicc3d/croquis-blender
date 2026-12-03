@@ -1,5 +1,6 @@
 """Read-only saved-project diagnostic; run in an isolated Blender child."""
 import gc
+import hashlib
 import json
 import os
 import sys
@@ -22,8 +23,17 @@ out = Path(os.environ['CROQUIS_TEST_OUT'])
 out.mkdir(parents=True, exist_ok=True)
 SAMPLE_COUNT = max(1, int(os.getenv('CROQUIS_PERF_SAVED_SCENE_SAMPLES', '30')))
 TARGET_P95_MS = 1000.0
+EAGER_CAMERA_DEPTH = os.getenv('CROQUIS_PERF_EAGER_CAMERA_DEPTH') == '1'
+EAGER_CAMERA_IDS = os.getenv('CROQUIS_PERF_EAGER_CAMERA_IDS') == '1'
+CPU_FADE = os.getenv('CROQUIS_PERF_CPU_FADE') == '1'
+CPU_MATERIAL_IDS = os.getenv('CROQUIS_PERF_CPU_MATERIAL_IDS') == '1'
+RESOLUTION = os.getenv('CROQUIS_PERF_SAVED_SCENE_RESOLUTION')
 report = {'status': 'failed', 'scope': 'saved_project_camera_edit_to_gpu_readback',
           'requested_samples': SAMPLE_COUNT, 'target_p95_ms': TARGET_P95_MS,
+          'camera_depth_mode': 'eager' if EAGER_CAMERA_DEPTH else 'resident_outlines',
+          'camera_id_mode': 'eager' if EAGER_CAMERA_IDS else 'on_demand',
+          'fade_mode': 'cpu' if CPU_FADE else 'resident',
+          'material_id_mode': 'cpu_reference' if CPU_MATERIAL_IDS else 'gpu_exact_tiles',
           'frames': []}
 renderer = None
 layers = None
@@ -31,9 +41,17 @@ try:
     scene = bpy.context.scene
     if scene.camera is None:
         raise AssertionError('Saved project has no active camera')
+    render_width = 1280
+    if RESOLUTION:
+        render_width, render_height = (int(side) for side in RESOLUTION.split('x', 1))
+        scene.render.resolution_x = render_width
+        scene.render.resolution_y = render_height
+        scene.render.resolution_percentage = 100
     settings = presets.apply_preset(presets.DEFAULTS, 'colour_marker')
     settings['paper'] = 'white'
-    renderer = GpuRenderer()
+    renderer = GpuRenderer(resident_outlines=not EAGER_CAMERA_DEPTH,
+                           gpu_material_ids=not CPU_MATERIAL_IDS,
+                           resident_ids=not EAGER_CAMERA_IDS, resident_fade=not CPU_FADE)
     cache = sv.GeometryCache()
     camera_states = set()
     style_states = set()
@@ -55,7 +73,7 @@ try:
             camera_states.add(tuple(float(value) for value in camera._v.m.reshape(-1)))
         source = sv.BlenderView(bpy.context, depsgraph, camera, cache=cache)
         captured = time.perf_counter()
-        layers, passes, metrics = renderer.render(source, RenderRequest(1280), settings)
+        layers, passes, metrics = renderer.render(source, RenderRequest(render_width), settings)
         pixels = GpuStrokePass.read(layers.gpu_texture)
         finish = time.perf_counter()
         if profiler:
@@ -72,6 +90,8 @@ try:
                 np.clip(np.rint(srgb * 255), 0, 255).astype(np.uint8)))
         report['frames'].append({'frame': frame, 'triangles': len(source), 'strokes': len(layers.strokes),
             'capture_ms': (captured-start)*1000, 'full_frame_ms': (finish-start)*1000,
+            'rgba_sha256': hashlib.sha256(memoryview(pixels).cast('B')).hexdigest(),
+            'material_ids_sha256': hashlib.sha256(memoryview(renderer._view.index).cast('B')).hexdigest(),
             'passes': passes, 'metrics': metrics})
         print('CROQUIS_SAVED_FRAME=' + json.dumps(report['frames'][-1]), flush=True)
         layers = None

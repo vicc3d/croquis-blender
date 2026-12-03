@@ -41,6 +41,7 @@ class CROQUIS_PT_main(_Base, bpy.types.Panel):
               and not props.gpu_compute_available()):
             col.label(text="CPU + GPU requires GPU compute and storage-buffer support. Select CPU.",
                       icon="ERROR")
+        col.prop(s, "renderer_backend", expand=True)
         col.template_icon_view(s, "preset", show_labels=True, scale=6.0, scale_popup=5.0)
         row = col.row(align=True)
         row.prop(s, "preset", text="")

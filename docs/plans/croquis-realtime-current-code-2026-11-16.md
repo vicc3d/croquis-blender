@@ -1,17 +1,17 @@
 # Croquis: plano revisado a partir do código atual
 
-Data: 16/11/2026. Status da execução: **R0 e R1 concluídos; R2–R6 parciais; R7 pendente.** Este documento substitui a ordem de trabalho do [plano anterior](croquis-realtime-gpu.md), mantendo o histórico daquele documento.
+Data: 16/11/2026. Última atualização em 28/11/2026. **R0 e R1 concluídos. R2–R7 parciais.** Este documento substitui a ordem de trabalho do [plano anterior](croquis-realtime-gpu.md), mantendo o histórico daquele documento.
 
 ## TODO — acompanhamento da execução
 
 - [x] **R0 — baseline:** métricas fixadas para os cenários e backends registrados.
 - [x] **R1 — modos e interface:** CPU e CPU + GPU roteados; GPU-only continua sinalizado como indisponível até completar os passes.
 - [ ] **R2 — agendamento e custos:** core 31/31, ciclo de vida com 30 redimensionamentos/fechamentos e A/B de callback/GC em 3 × 30 s por condição nos dois backends concluídos. Ainda falta a matriz completa de presets/cenas/resoluções; as latências continuam acima das metas.
-- [ ] **R3 — IDs GPU corretos:** attachment `R32UI`, máscaras conservadoras e reparo esparso com fallback integral já exercitados no renderer em Vulkan/OpenGL. Falta deixar de calcular a referência CPU para a imagem inteira nos casos GPU elegíveis e comprovar os critérios da etapa numa cena real.
-- [ ] **R4 — mapas residentes:** mapas de face, sombras residentes e momentos de eixo longo migrados para marcador/contraste. Falta retirar a materialização CPU de depth/IDs onde ainda alimenta consumidores legados e migrar aquarela/hachuras.
-- [ ] **R5 — linhas e hachuras residentes:** amostras por aresta e compactação de runs consultam depth/IDs residentes; somente endpoints compactos retornam à CPU. Falta migrar clipping/classificação/união, geração e expansão de `Stroke`, hachuras e demais efeitos.
-- [ ] **R6 — geometria e CPU + GPU:** assets locais agora cobrem instâncias de coleção e Geometry Nodes; cena mista e ordem dos IDs passam em captura fria. Falta fechar otimização/partição CPU + GPU e validar renderização end-to-end dessa mistura.
-- [ ] **R7 — WYSIWYG e distribuição:** comparar a janela real com F12, completar a matriz dos modos/backends e validar o pacote final.
+- [ ] **R3 — IDs GPU corretos:** o raster FP64 por tiles resolve os IDs em `R32UI` sem raster CPU nas fixtures elegíveis e na cena salva, em dois backends e resoluções. A visibilidade ainda usa a proximidade do primeiro raster. Cenas fora do orçamento usam o fallback CPU. Falta fechar a autoridade de ID/proximidade e validar os limites de contagem e os dispositivos adicionais.
+- [ ] **R4 — mapas residentes:** mapas de face, sombras e desvanecimento do preenchimento usam texturas residentes nos estilos sem hachuras. Profundidade e IDs ficam na GPU até um consumidor CPU solicitar leitura. Hachuras, linhas de construção, chão e opacidade ainda podem materializar os IDs.
+- [ ] **R5 — linhas e hachuras residentes:** amostras por aresta, compactação de runs e classificação de contornos consultam depth/IDs residentes. A CPU recebe endpoints e flags, recorta e une os segmentos. Falta migrar essas etapas restantes, geração e expansão de `Stroke`, hachuras e demais efeitos.
+- [ ] **R6 — geometria e CPU + GPU:** assets locais cobrem instâncias de coleção e Geometry Nodes. A cena mista tem comparação de captura, depth/IDs e RGBA final contra o caminho world-space. Falta fechar a partição CPU + GPU e a matriz de edições.
+- [ ] **R7 — WYSIWYG e distribuição:** o ZIP 0.7.9 desta revisão foi instalado em perfil privado. Faltam a comparação da janela real com F12, a matriz dos modos/backends e a validação do pacote sobre a implementação final.
 
 Meta permanece **ativa** até que todos os itens pendentes sejam implementados ou tenham seus limites de aceite explicitamente resolvidos e registrados.
 
@@ -107,6 +107,67 @@ As medições não atendem à meta intermediária de 100 ms p95 entre quadros, 6
 - R6 agora mantém instâncias de coleção e Geometry Nodes em assets locais. Na cena mista, uma curva inelegível recebe um asset world-space próprio sem expulsar os assets dos meshes elegíveis. `cache_regression` passou com captura byte a byte igual ao rebuild frio, três instâncias Geometry Nodes, ordem de IDs preservada e reuso do core ao mover a instância: `build/checks/r6-gn-mixed-final-20261116/run/manifest.json` (`FAILURES: 0`). O smoke valida captura/contrato de geometria, não renderização GPU ponta a ponta; buffers compartilhados e a partição/otimização CPU + GPU ainda faltam. A primeira inicialização do runner Store falhou com `WinError 1920`; a rodada final usou o launcher autorizado e encerrou normalmente.
 - R7 segue pendente; os smokes desta etapa não comprovam a comparação WYSIWYG na janela real nem fecham distribuição e matriz de modos.
 - A falha histórica do pytest core veio do CPython host sem NumPy e do Python empacotado no Blender sem pytest; `check_contracts.py` passou separadamente. Para fechar a lacuna, CPython 3.13.13 e `requirements/dev.txt` foram preparados em venv temporário fora do repositório e `tools/check.py --suite core --python-exe ...` passou com 31/31 testes após a integração R3: `build/checks/r2-core-cpython313-v3-20261116/run/manifest.json`. A primeira tentativa pela Store não recebeu o argumento do launcher; a tentativa seguinte deixou um perfil parcial após `WinError 1920`, então o smoke foi relançado em diretório novo com `--store-launcher` e concluiu. O histórico da coleta anterior permanece em `build/checks/r4-core-regression-blenderpython-20261116/run/manifest.json`.
+
+### Avanços em 27/11/2026
+
+- **R2.** Uma caminhada de 30 s em Colour Marker, Vulkan e 1558×876 publicou 5,23 quadros/s. O p95 evento→publicação foi 207,9 ms e o p95 do callback foi 29,8 ms. A amostra passou no smoke de publicação e ficou acima das metas de latência. Evidência em `build/checks/realtime-final-walk-vulkan/manifest.json`.
+- **R3.** Em Vulkan e OpenGL, a fixture com 11 faces usou o raster CPU em apenas 2 faces ambíguas e produziu os mesmos IDs da referência integral. O oclusor aciona o raster integral. Uma edição só de material recompõe os IDs nativos quando elimina a ambiguidade. Fora da região isolada, valem os IDs do raster GPU. Na cena salva de 6.452 faces, os 30 quadros aquecidos ainda usaram o raster CPU integral. Em Vulkan, a 1280×1280, o p95 com readback foi 686,7 ms. A versão da cena salva difere da usada em R0. Evidência em `build/checks/realtime-final-project-vulkan/artifacts/project-1/saved-project-diagnostic.json`.
+- **R4.** A aquarela com sombras e sem hachuras usa o mapa de faces residente. A lista de lavagens usa as cores presentes nas faces e mantém a ordem do desenho. O erro máximo de preenchimento contra CPU foi 5,06e-7 em Vulkan e 5,66e-7 em OpenGL, com zero bytes de upload e readback dos mapas de pixels. O preset Aquarela ativa hachuras e ainda depende de mapas CPU.
+- **R5.** O reaproveitamento da textura compacta devolvia endpoints de quadros anteriores na última linha de leitura. O smoke passou de 4.800 para 4.400 endpoints com a mesma textura e confirmou os índices exatos nos dois backends, tanto com amostras CPU quanto com geração residente.
+- **R6.** A captura incluiu a curva legada, a entrada mesh convertida entregue pelo depsgraph, os meshes diretos e as instâncias de coleção e Geometry Nodes. O RGBA final de Colour Marker com sombras foi idêntico ao render da captura fria em world-space em ambos os backends.
+- **R7.** O ZIP 0.7.9 foi instalado em perfil privado e o smoke passou em Vulkan. Na cena salva, o diferencial CPU/GPU passou em Vulkan e OpenGL após liberar a textura retida pelo teste. O SSIM foi 0,999995/0,999996, com erro localizado de até 88 níveis de byte e 1.214 traços CPU contra 1.213 no híbrido. Esse teste compara renders da cena salva. A comparação do display da janela com F12 segue pendente. Evidências em `build/checks/realtime-final-package/manifest.json`, `build/checks/realtime-saved-parity-vulkan/manifest.json` e `build/checks/realtime-saved-parity-opengl/manifest.json`.
+
+Validação desta revisão: core 31/31 no CPython 3.14 com dependências do cache local, Blender 8/8, GPU 13/13 em Vulkan e 13/13 em OpenGL, viewport 3/3 e instalação do ZIP. Os manifests GPU estão em `build/checks/realtime-final-gpu-vulkan/manifest.json` e `build/checks/realtime-final-gpu-opengl/manifest.json`.
+
+#### Profundidade de câmera e contornos residentes
+
+O passe de contorno usa a textura de profundidade `R32F` e os IDs `R32UI` da câmera. As posições de amostra e o limite de profundidade preservam a decisão legada. A CPU recebe as flags por segmento e continua fazendo o recorte, a união e a geração dos traços. A leitura integral de profundidade fica sob demanda para falhas de visibilidade residente. O smoke da cena mista confirmou RGBA exato entre o caminho residente, a leitura integral e a recuperação forçada, nos dois backends.
+
+No A/B da cena salva em 1280×1280, os hashes RGBA coincidiram nos 31 estados de câmera de cada backend. Em todos os quadros aquecidos, a leitura de profundidade caiu de 6,25 MiB para zero. A leitura dos IDs continuou em 6,25 MiB. O passe de contorno enviou 20.590 bytes e leu 4.352 bytes por quadro na mediana.
+
+| Backend | p50 de projeção e visibilidade com leitura integral / residente | p95 do quadro completo com leitura integral / residente |
+| --- | ---: | ---: |
+| Vulkan | 26,1 / 17,0 ms | 657,2 / 649,1 ms |
+| OpenGL | 23,6 / 19,3 ms | 607,7 / 626,1 ms |
+
+Cada condição mediu 30 estados aquecidos. A mediana da etapa caiu nos dois backends. O p95 do quadro completo variou em sentidos opostos. A resolução de IDs por material ainda consumiu cerca de 230 ms na mediana e usou o raster CPU integral. Evidências em `build/checks/realtime-outline-ab-{vulkan,opengl}-{resident,eager}/manifest.json`.
+
+Em uma caminhada de 30 s em Vulkan, Colour Marker e 1558×876, a viewport publicou 6,03 quadros/s, com p95 de 173,2 ms entre evento e publicação e de 26,8 ms no callback. As metas de 66,7 ms e 4 ms seguem abertas. O smoke de viewport passou em Vulkan e OpenGL, assim como os 13 checks GPU de cada backend e os 31 testes do core. Evidências em `build/checks/realtime-outline-walk-vulkan/manifest.json`, `build/checks/realtime-outline-viewport-{vulkan,opengl}/manifest.json`, `build/checks/realtime-outline-gpu-{vulkan,opengl}/manifest.json` e `build/checks/realtime-outline-core/manifest.json`.
+
+### Raster de IDs por material em 28/11/2026
+
+O raster FP64 por tiles de 8×8 aplica cobertura, profundidade e desempate por pixel na GPU. A CPU compartilha com a referência a projeção, o recorte no plano próximo e a ordem dos grupos de triângulos. Os 13 casos do smoke cobrem perspectiva, recorte, superfícies coplanares, origem distante, escalas distintas e desempate entre tamanhos de triângulo. O renderer selecionou o resultado GPU mesmo quando um oclusor exigia anteriormente a referência integral. O smoke dos mapas de face verificou preenchimento residente após resolver a ambiguidade e recuperou os IDs corretos quando o teste restringiu o orçamento de tiles.
+
+No A/B da cena salva de 6.452 faces, os 31 estados de câmera de cada par produziram hashes idênticos para IDs e RGBA. Todos os quadros da condição GPU registraram `cpu_reference_material_ids=false`. A coluna de IDs mede a mediana de 30 movimentos com câmera aquecida. O p95 do quadro completo inclui a captura e o readback de RGBA.
+
+| Resolução e backend | IDs p50 CPU / GPU | Quadro completo p95 CPU / GPU |
+| --- | ---: | ---: |
+| 1280×1280 Vulkan | 248,4 / 22,9 ms | 844,4 / 449,1 ms |
+| 1280×1280 OpenGL | 223,5 / 22,8 ms | 610,5 / 327,4 ms |
+| 1920×1080 Vulkan | 218,1 / 22,4 ms | 1201,0 / 494,4 ms |
+| 1920×1080 OpenGL | 203,6 / 25,9 ms | 613,8 / 412,6 ms |
+
+O passe GPU enviou cerca de 1,03–1,06 MiB de tabelas na mediana e leu os IDs resolvidos para os consumidores CPU. A leitura inicial dos IDs continua ocorrendo. Em 1280×1280 são duas leituras de 6,25 MiB por quadro ambíguo. A visibilidade ainda consulta a proximidade do raster nativo. O passe híbrido mantém fallback CPU explícito acima de 500 mil faces de entrada, acima de 1 milhão de referências por tile somadas para o quadro, ou quando o passe GPU falha. Os manifests estão em `build/checks/realtime-exact-ids-ab-{1280x1280,1920x1080}-{vulkan,opengl}-{gpu,cpu}/manifest.json`.
+
+A caminhada de 30 s em Vulkan na janela da cena salva publicou 3,13 quadros/s com desenho de 836×836. O p95 evento→publicação foi 572,2 ms e o p95 do callback foi 84,9 ms. O smoke de publicação ociosa também passou. Passaram GPU 13/13 em cada backend, core 31/31 e a instalação do ZIP em perfil privado. Evidências em `build/checks/realtime-exact-ids-saved-walk-vulkan/manifest.json`, `build/checks/realtime-exact-ids-saved-viewport-vulkan/manifest.json`, `build/checks/realtime-exact-ids-gpu-{vulkan,opengl}/manifest.json`, `build/checks/realtime-exact-ids-core/manifest.json` e `build/checks/realtime-exact-ids-package/manifest.json`.
+
+### Leitura dos IDs sob demanda
+
+A câmera mantém o `R32UI` residente até um consumidor pedir os IDs. Quando há ambiguidade, primeiro seleciona o attachment FP64 resolvido. O preenchimento residente e as sombras usam o attachment selecionado diretamente. A referência CPU ainda pode solicitar os IDs nativos durante a recuperação. O cache da vista retém a cópia NumPy depois da primeira solicitação, e uma mudança de câmera invalida o acesso ao attachment anterior. O cache do projetor conserva separadamente resultados com e sem leitura na CPU.
+
+Os smokes dos mapas de face verificaram zero leitura integral para os caminhos residente nativo e residente ambíguo sem efeitos CPU. Ativar o acabamento inacabado na vista ambígua em cache fez uma leitura dos IDs resolvidos. O quadro seguinte reutilizou a cópia. Um limite artificial de tiles acionou uma leitura dos IDs nativos e preservou os IDs da referência CPU. Os 31 testes do core, os 13 checks GPU em cada backend e os 30 ciclos da viewport passaram. Evidências em `build/checks/realtime-camera-ids-core-final/manifest.json`, `build/checks/realtime-camera-ids-gpu-{vulkan,opengl}/manifest.json` e `build/checks/realtime-camera-ids-lifecycle/manifest.json`.
+
+Nos três pares A/B da cena salva em 1920×1080, cada par teve 31 estados com hashes idênticos de IDs e RGBA. O Colour Marker padrão leu 8.294.400 bytes de IDs resolvidos por quadro aquecido. A condição antecipada leu 16.588.800 bytes, somando IDs nativos e resolvidos.
+
+| Backend e rodada | Quadro completo p50 antecipada / sob demanda | Quadro completo p95 antecipada / sob demanda |
+| --- | ---: | ---: |
+| Vulkan, primeira | 444,8 / 435,1 ms | 493,4 / 572,7 ms |
+| Vulkan, ordem inversa | 434,7 / 426,4 ms | 520,9 / 491,6 ms |
+| OpenGL | 325,4 / 342,8 ms | 393,9 / 388,4 ms |
+
+O perfil de um quadro aquecido em Vulkan atribuiu 112 ms à geração CPU de traços e 52 ms ao cálculo CPU do desvanecimento. O perfil inclui a sincronização e o readback de RGBA e descreve a amostra instrumentada. Evidências em `build/checks/realtime-camera-ids-ab-{vulkan,opengl}-{eager,resident}/manifest.json`, `build/checks/realtime-camera-ids-repeat-vulkan-{eager,resident}/manifest.json` e `build/checks/realtime-camera-ids-profile-vulkan/manifest.json`.
+
+Na caminhada de 30 s em Vulkan, a janela da cena salva publicou 3,20 quadros/s com desenho de 836×836. O p95 evento→publicação foi 353,0 ms e o p95 do callback foi 85,1 ms. Essa execução mede a janela real nesta revisão. Evidência em `build/checks/realtime-camera-ids-saved-walk-vulkan/manifest.json`.
 
 ## Requisitos definidos pelo usuário
 

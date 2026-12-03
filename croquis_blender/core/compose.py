@@ -64,10 +64,20 @@ def subject_box(index: np.ndarray):
     if not len(rows):
         return None
     cols = np.nonzero(mask.any(axis=0))[0]
-    cy, cx = (rows[0] + rows[-1]) / 2.0, (cols[0] + cols[-1]) / 2.0
-    ry = max(4.0, (rows[-1] - rows[0]) / 2.0)
-    rx = max(4.0, (cols[-1] - cols[0]) / 2.0)
+    return subject_box_from_bounds(cols[0], rows[0], cols[-1], rows[-1])
+
+
+def subject_box_from_bounds(x_min, y_min, x_max, y_max):
+    cx, cy = (x_min + x_max) / 2.0, (y_min + y_max) / 2.0
+    rx = max(4.0, (x_max - x_min) / 2.0)
+    ry = max(4.0, (y_max - y_min) / 2.0)
     return cx, cy, rx, ry
+
+
+def fade_ellipse(box, scale):
+    """Extend the subject box to cover its shadow and the ground at its foot."""
+    cx, cy, rx, ry = box
+    return cx, cy, rx * 1.35 + 30 * scale, ry * 1.25 + 30 * scale
 
 
 def fade_map(subject: np.ndarray, scale: float, seed: int = 61, wander=None) -> np.ndarray:
@@ -78,28 +88,65 @@ def fade_map(subject: np.ndarray, scale: float, seed: int = 61, wander=None) -> 
     box = subject_box(subject)
     if box is None:
         return np.ones((h, w))
-    cx, cy, rx, ry = box
-    # A margin round the subject: its shadow and the ground at its foot.
-    rx, ry = rx * 1.35 + 30 * scale, ry * 1.25 + 30 * scale
+    cx, cy, rx, ry = fade_ellipse(box, scale)
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
     d = np.hypot((xx - cx) / rx, (yy - cy) / ry)
     wander = _noise((h, w), 90.0 * scale, seed) if wander is None else wander
     return np.clip((1.1 - d) / 0.45 + (wander - 0.5) * 0.7, 0.0, 1.0)
 
 
+_MAX_CONSTRUCTION_PROBES = 262_144
+
+
+def _construction_probe_table(segs, lengths, scale, to_buffer):
+    """Prepare both extensions of each candidate through its longest reach."""
+    start, step = 8.0 * scale, 2.0 * scale
+    reaches = lengths * 0.45 + 20 * scale
+    lengths_in_steps = np.ceil((reaches - start) / step)
+    if (not np.isfinite(lengths_in_steps).all()
+            or 2 * lengths_in_steps.sum() > _MAX_CONSTRUCTION_PROBES):
+        return None
+    counts = np.repeat(lengths_in_steps.astype(np.int32), 2)
+    offsets = np.empty(len(counts) + 1, dtype=np.int32)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    rays = np.repeat(np.arange(len(counts)), counts)
+    steps = np.arange(start, reaches.max(), step)
+    steps = steps[np.arange(len(rays)) - offsets[rays]]
+    direction = (segs[:, 2:] - segs[:, :2]) / lengths[:, None]
+    directions = np.stack((-direction, direction), axis=1).reshape(-1, 2)
+    ends = segs.reshape(-1, 2)
+    points = ((ends[rays] + steps[:, None] * directions[rays]) * to_buffer).astype(np.int64)
+    int32 = np.iinfo(np.int32)
+    return np.clip(points, int32.min, int32.max).astype(np.int32), offsets
+
+
 def construction_strokes(segs: np.ndarray, height: int, width: int,
                          hand: float, seed: int = 17, index=None,
-                         to_buffer: float = 1.0) -> list:
+                         to_buffer: float = 1.0, *, first_hit_provider=None) -> list | None:
     """Thin, light strokes running on past the ends of some of the longest
     lines, as a sketcher's guides: only over empty paper (``index``, the
     view's buffer, -1 where no model is; it stops where the model begins),
-    and never two along nearly the same line."""
+    and never two along nearly the same line. A batched provider can return the
+    first occupied sample on each extension, or None to request the index path."""
     if not len(segs):
         return []
     s = height / st.REFERENCE_HEIGHT
     length = np.hypot(segs[:, 2] - segs[:, 0], segs[:, 3] - segs[:, 1])
     order = np.argsort(-length)
-    long_ones = [i for i in order if length[i] > 0.10 * height]
+    long_ones = order[length[order] > 0.10 * height]
+    first_hits = None
+    if first_hit_provider is not None and len(long_ones):
+        probes = _construction_probe_table(segs[long_ones], length[long_ones], s, to_buffer)
+        if probes is None:
+            return None
+        first_hits = first_hit_provider(*probes)
+        if first_hits is None or len(first_hits) != len(probes[1]) - 1:
+            return None
+        first_hits = first_hits.reshape(-1, 2)
+        ray_lengths = np.diff(probes[1]).reshape(-1, 2)
+        if np.any(first_hits < -1) or np.any(first_hits >= ray_lengths):
+            return None
     rng = random.Random(seed)
     chosen: list = []                    # (point, unit direction) per line
     out_segs = []
@@ -113,14 +160,16 @@ def construction_strokes(segs: np.ndarray, height: int, width: int,
                     return True
         return False
 
-    def free_reach(end, d, reach):
+    def free_reach(end, d, reach, first_hit):
         """How far from ``end`` along ``d`` the paper stays empty."""
-        if index is None:
+        if index is None and first_hit is None:
             return reach
-        h, w = index.shape
         steps = np.arange(8.0 * s, reach, 2.0 * s)
         if not len(steps):
             return 0.0
+        if first_hit is not None:
+            return float(steps[first_hit]) - 4.0 * s if 0 <= first_hit < len(steps) else reach
+        h, w = index.shape
         pts = (end[None, :] + steps[:, None] * d[None, :]) * to_buffer
         x, y = pts[:, 0].astype(np.int64), pts[:, 1].astype(np.int64)
         inside = (x >= 0) & (x < w) & (y >= 0) & (y < h)
@@ -130,7 +179,7 @@ def construction_strokes(segs: np.ndarray, height: int, width: int,
             return float(steps[int(np.argmax(hits))]) - 4.0 * s
         return reach
 
-    for i in long_ones:
+    for candidate, i in enumerate(long_ones):
         if len(chosen) >= limit:
             break
         a, b = segs[i, :2], segs[i, 2:]
@@ -138,11 +187,12 @@ def construction_strokes(segs: np.ndarray, height: int, width: int,
         if same_line(a, d):
             continue
         made = False
-        for end, sign in ((a, -1.0), (b, 1.0)):
+        for side, (end, sign) in enumerate(((a, -1.0), (b, 1.0))):
             if rng.random() < 0.35:
                 continue
             reach = free_reach(end, sign * d,
-                               length[i] * rng.uniform(0.12, 0.45) + 20 * s)
+                               length[i] * rng.uniform(0.12, 0.45) + 20 * s,
+                               None if first_hits is None else first_hits[candidate, side])
             if reach < 18 * s:
                 continue
             out_segs.append(np.r_[end + sign * d * 6 * s, end + sign * d * reach])

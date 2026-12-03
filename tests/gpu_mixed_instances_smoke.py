@@ -1,4 +1,4 @@
-"""GPU depth/ID smoke for local mesh instances mixed with world fallbacks."""
+"""Compare the mixed local/world GPU drawing with a cold world-space render."""
 import gc
 import json
 import os
@@ -16,7 +16,7 @@ out.mkdir(parents=True, exist_ok=True)
 result = {
     "status": "failed",
     "suite": "gpu",
-    "scope": "mixed_local_collection_geometry_nodes_and_world_fallback_depth_ids",
+    "scope": "mixed_local_collection_geometry_nodes_and_world_fallback_render",
     "backend_requested": os.getenv("CROQUIS_GPU_BACKEND") or None,
 }
 depth_pass = None
@@ -43,8 +43,12 @@ try:
 
     from croquis_blender.scene_view import BlenderView, camera_from_object
     from croquis_blender.scene_geometry import GeometryCache
-    from croquis_blender.core.visibility import clip_matrix, depth_buffer
+    from croquis_blender.core import presets
+    from croquis_blender.core.visibility import clip_matrix
+    from croquis_blender.rendering import RenderRequest
     from croquis_blender.rendering.gpu.depth import GpuDepthPass
+    from croquis_blender.rendering.gpu.renderer import GpuRenderer
+    from croquis_blender.rendering.gpu.strokes import GpuStrokePass
 
     scene = bpy.context.scene
     scene.render.resolution_x = 256
@@ -110,8 +114,8 @@ try:
     modifier = gn_instancer.modifiers.new("R6 GPU Geometry Nodes instances", "NODES")
     modifier.node_group = gn_group
 
-    # The curve has no local mesh core. Its evaluated world triangles should
-    # occupy one fallback range while the shared cube remains one asset.
+    # Blender exposes the legacy curve and may also expose a converted mesh
+    # entry. The legacy entry uses a world-space fallback for its own range.
     curve_data = bpy.data.curves.new("R6 GPU fallback curve", "CURVE")
     curve_data.dimensions = "3D"
     spline = curve_data.splines.new("POLY")
@@ -135,6 +139,9 @@ try:
 
     bpy.context.view_layer.update()
     depsgraph = bpy.context.evaluated_depsgraph_get()
+    curve_mesh_matrices = [np.asarray(item.matrix_world, dtype=np.float64).copy()
+                           for item in depsgraph.object_instances
+                           if item.object.original == curve and item.object.type == "MESH"]
     camera = camera_from_object(camera_obj.evaluated_get(depsgraph), depsgraph, scene)
     mixed = BlenderView(bpy.context, depsgraph, camera, cache=GeometryCache())
     cold = BlenderView(bpy.context, depsgraph, camera, cache=GeometryCache())
@@ -165,7 +172,7 @@ try:
                              if instance.asset.key == shared_key]
     unique_live_assets = {instance.asset.key for instance in live_instances}
     asset_inventory = []
-    for key in unique_live_assets:
+    for key in sorted(unique_live_assets):
         entries = [instance for instance in live_instances if instance.asset.key == key]
         asset_inventory.append({
             "key_prefix": bytes(key).hex()[:12],
@@ -179,14 +186,18 @@ try:
     result["asset_inventory"] = asset_inventory
     check(len(shared_mesh_instances) >= 5,
           "collection and Geometry Nodes placements reuse the direct mesh asset")
-    check(len(unique_live_assets) == 2,
-          f"one shared local mesh plus one curve fallback asset, found {len(unique_live_assets)}: "
-          f"{asset_inventory}")
-    fallback_instances = [instance for instance in live_instances
-                          if instance.asset.key != shared_key]
-    check(len(fallback_instances) == 1
-          and np.array_equal(fallback_instances[0].matrix, np.eye(4)),
-          "inelegible curve is represented by one identity-matrix world fallback")
+    curve_instances = [instance for instance in live_instances
+                       if instance.asset.key != shared_key]
+    fallback_instances = [instance for instance in curve_instances
+                          if np.array_equal(instance.matrix, np.eye(4))]
+    check(len(fallback_instances) == 1,
+          "legacy curve entry has one identity-matrix world fallback")
+    converted_instances = [instance for instance in curve_instances
+                           if not np.array_equal(instance.matrix, np.eye(4))]
+    check(len(converted_instances) == len(curve_mesh_matrices)
+          and all(np.array_equal(instance.matrix, matrix)
+                  for instance, matrix in zip(converted_instances, curve_mesh_matrices)),
+          f"converted curve meshes retain their evaluated placement: {asset_inventory}")
 
     order_mismatches = []
     for instance in live_instances:
@@ -250,6 +261,7 @@ try:
         "unique_nonempty_assets": len(unique_live_assets),
         "shared_mesh_instance_count": len(shared_mesh_instances),
         "fallback_instance_count": len(fallback_instances),
+        "converted_curve_instance_count": len(converted_instances),
         "coverage_union_pixels": int(union.sum()),
         "coverage_delta_pixels": int(mask_delta.sum()),
         "coverage_delta_outside_boundary": outside_delta,
@@ -269,6 +281,71 @@ try:
           f"{int((~q_ok).sum())} pixels")
     check(bool(local_mask.any()) and bool(cold_mask.any()),
           "both GPU paths rasterize the mixed fixture")
+
+    # Exercise shading, shadows, strokes and final composition through the
+    # renderer with the same captured inputs and camera on both paths.
+    cold.gpu_local_complete = False
+    settings = presets.apply_preset(presets.DEFAULTS, "colour_marker")
+    settings["shadows"] = True
+    renderer = GpuRenderer()
+    eager_renderer = GpuRenderer(resident_outlines=False)
+    fallback_renderer = GpuRenderer()
+    try:
+        def render_rgba(active_renderer, view):
+            frame, _passes, metrics = active_renderer.render(view, RenderRequest(width), settings)
+            return GpuStrokePass.read(frame.gpu_texture), metrics
+
+        local_rgba, local_render = render_rgba(renderer, mixed)
+        local_outlines = renderer._view.outline.copy()
+        local_segments = renderer._view.segs.copy()
+        cold_rgba, cold_render = render_rgba(renderer, cold)
+        check(local_render["depth"].get("local_geometry") is True
+              and cold_render["depth"].get("local_geometry") is not True,
+              "renderer used distinct local and cold world-space projection paths")
+        check(local_render["resident_face_maps_used"]
+              and local_render["shadow_sampling"].get("resident_flags"),
+              "mixed render exercised resident fill and shadows")
+        for metrics in (local_render, cold_render):
+            check(metrics["depth"]["readback_bytes"] == width * height * 4,
+                  "camera readback contains the ID attachment only")
+            check(metrics["outline_classification"].get("segments", 0) > 0,
+                  "mixed render classified outlines against resident depth")
+            check(metrics["depth"]["depth_readback_bytes"] == 0,
+                  "mixed render left camera depth on the GPU")
+        eager_rgba, eager_metrics = render_rgba(eager_renderer, mixed)
+        check(eager_metrics["depth"]["depth_readback_bytes"] == width * height * 4,
+              "eager baseline read the full depth attachment")
+        check(np.array_equal(eager_renderer._view.outline, local_outlines)
+              and np.array_equal(eager_renderer._view.segs, local_segments)
+              and np.array_equal(eager_rgba, local_rgba),
+              "resident outline flags, segments and final RGBA match eager readback exactly")
+
+        # Refuse the outline dispatch while leaving the resident edge runs
+        # available. The hybrid renderer must recover the original raster.
+        fallback_renderer.visibility_pass.classify_outlines = lambda *_args: None
+        fallback_rgba, fallback_metrics = render_rgba(fallback_renderer, mixed)
+        check(fallback_metrics["depth"].get("depth_fallback_readback") is True
+              and fallback_metrics["depth"]["depth_readback_bytes"] == width * height * 4,
+              "outline failure materialized exactly one camera depth attachment")
+        check(np.array_equal(fallback_renderer._view.zbuf, eager_renderer._view.zbuf)
+              and np.array_equal(fallback_rgba, eager_rgba),
+              "deferred fallback preserves depth orientation and final RGBA")
+        max_rgba_error = float(np.max(np.abs(local_rgba - cold_rgba)))
+        check(max_rgba_error == 0.0,
+              f"mixed renderer differs from the cold world drawing: max RGBA error {max_rgba_error}")
+        result["render_comparison"] = {
+            "max_rgba_error": max_rgba_error,
+            "local_projection": local_render["depth"]["projection"],
+            "cold_projection": cold_render["depth"]["projection"],
+            "resident_face_maps": local_render["resident_face_maps_used"],
+            "eager_and_fallback_rgba_exact": True,
+            "depth_readback_bytes_avoided": eager_metrics["depth"]["depth_readback_bytes"],
+            "local_outline_classification": local_render["outline_classification"],
+        }
+    finally:
+        fallback_renderer.close()
+        eager_renderer.close()
+        renderer.close()
     result["status"] = "passed"
 except Exception as exc:
     result["error"] = repr(exc)

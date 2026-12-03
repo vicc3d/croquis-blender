@@ -183,7 +183,7 @@ try:
     resident_texture = paint_pass.render(
         None, style=resident_style, scale=0.04, medium="watercolour",
         resident_maps=resident_maps_texture, resident_colour_available=True,
-        resident_tone_available=True)
+        resident_tone_available=True, resident_marker_ids=(3,))
     textures.append(resident_texture)
     resident_actual = paint_pass.readback(resident_texture)[:, :, :3]
     resident_delta = np.abs(resident_actual.astype(np.float64) - resident_expected)
@@ -198,6 +198,8 @@ try:
             or resident_metrics.get("resident_map_readback_bytes") != 0
             or resident_metrics.get("cpu_fallback") is not False):
         raise AssertionError(f"resident watercolour used a CPU map path: {resident_metrics}")
+    if resident_metrics["wash_layers"] != 5:
+        raise AssertionError("resident watercolour scheduled washes outside the face palette")
     result["cases"]["resident_colour_five_washes_tone"] = {
         "status": "passed", "max_absolute_error": resident_max_error,
         "mean_absolute_error": float(resident_delta.mean()),
@@ -221,6 +223,7 @@ finally:
     resident_maps_texture = None
     triangle_ids_texture = None
     fixture_shader = None
+    initial = storage = None
     fixture_resources.clear()
     textures.clear()
     if face_map_pass is not None:

@@ -1,9 +1,7 @@
 """GPU raster depth/triangle-ID pass for the Blender 5.3 GPU API.
 
-This is a deliberately small first pass. It materializes its two attachments
-on the CPU because the existing visibility and shade code consumes NumPy
-maps. The transfer is measured and reported; no CPU reference result is used
-as a substitute for this pass.
+The hybrid renderer can retain the depth attachment for GPU visibility while
+materializing IDs for the remaining CPU consumers.
 """
 from __future__ import annotations
 
@@ -12,6 +10,7 @@ import time
 import numpy as np
 
 from .context import ensure_context
+from .material_ids import GpuMaterialIdPass
 
 from ...core import visibility as vis
 
@@ -63,6 +62,7 @@ class GpuDepthPass:
         self._projector = None
         self._projector_checked = False
         self._projector_error = None
+        self._material_ids = GpuMaterialIdPass()
         self.last_id_upload_bytes = 0
         self._id_upload_shader = None
         self._id_upload_initial = None
@@ -83,12 +83,13 @@ class GpuDepthPass:
         self._sparse_id_upload_shader = None
         self._sparse_id_upload_initials = self._sparse_id_upload_buffers = ()
         self.last_id_repair_metrics = {}
+        self._material_ids.close()
         if self._projector is not None:
             self._projector.close()
             self._projector = None
 
     def render(self, triangles, mvp, width, height, perspective, geometry_key=None,
-               local_instances=None, readback=True):
+               local_instances=None, readback=True, readback_depth=True):
         import gpu
         ensure_context()
         # A CPU fallback or empty input must not expose the last native map to
@@ -107,7 +108,8 @@ class GpuDepthPass:
             try:
                 zbuf, index, metrics, self.texture = self._projector.render(
                     triangles, mvp, width, height, perspective, geometry_key,
-                    local_instances=local_instances, readback=readback)
+                    local_instances=local_instances, readback=readback,
+                    readback_depth=readback_depth)
                 self.id_texture = self._projector.id_texture
                 return zbuf, index, metrics
             except ValueError as exc:
@@ -116,6 +118,59 @@ class GpuDepthPass:
         result[2]['projection'] = 'cpu_reference_preparation'
         result[2]['fp64_unavailable_reason'] = self._projector_error
         return result
+
+    def read_depth(self, index, metrics):
+        """Materialize the current camera depth when resident visibility fails."""
+        started = time.perf_counter()
+        raw = self.texture.read()
+        pixels = np.frombuffer(raw, dtype=np.float32).reshape(index.shape)[::-1]
+        depth = np.where(index >= 0, pixels, -np.inf).astype(np.float64)
+        metrics['depth_readback_bytes'] += pixels.nbytes
+        metrics['readback_bytes'] += pixels.nbytes
+        metrics['depth_fallback_readback'] = True
+        metrics['total_ms'] += (time.perf_counter() - started) * 1000
+        return depth
+
+    @property
+    def last_exact_id_metrics(self):
+        return self._material_ids.last_metrics
+
+    def rasterize_exact_ids(self, triangles, matrix, width, height, perspective):
+        """Select the resident exact IDs after a successful dispatch."""
+        if self.id_texture is None:
+            self._material_ids.last_metrics = {"fallback_reason": "native camera ID texture unavailable"}
+            return False
+        if not self._material_ids.rasterize(triangles, matrix, width, height, perspective):
+            return False
+        self.id_texture = self._material_ids.texture
+        return True
+
+    def read_ids(self, metrics):
+        """Materialize the selected native or exact camera IDs on demand."""
+        texture = self.id_texture
+        if texture is None:
+            raise RuntimeError("camera ID attachment is unavailable")
+        started = time.perf_counter()
+        raw = texture.read()
+        pixels = np.frombuffer(raw, dtype=np.uint32).reshape(texture.height, texture.width)
+        index = pixels[::-1].astype(np.int64)
+        index -= 1
+        if texture is self._material_ids.texture:
+            metrics['triangle_id_repair_readback_bytes'] = pixels.nbytes
+        else:
+            metrics['native_id_readback_bytes'] = pixels.nbytes
+            metrics['readback_bytes'] = metrics.get('readback_bytes', 0) + pixels.nbytes
+        metrics['id_readback_ms'] = metrics.get('id_readback_ms', 0.0) + (time.perf_counter() - started) * 1000
+        return index
+
+    def resolve_exact_ids(self, triangles, matrix, width, height, perspective):
+        """Rasterize and read the exact IDs for callers that need the array."""
+        if not self.rasterize_exact_ids(triangles, matrix, width, height, perspective):
+            return None
+        readback_metrics = {}
+        index = self.read_ids(readback_metrics)
+        self._material_ids.last_metrics['readback_bytes'] = readback_metrics['triangle_id_repair_readback_bytes']
+        return index
 
     def upload_reference_ids(self, index):
         """Replace the native ID texture with the exact CPU reference IDs.
@@ -162,6 +217,8 @@ class GpuDepthPass:
         shader.image("ids_out", self.id_texture)
         shader.uniform_int("image_size", (width, height))
         gpu.compute.dispatch(shader, (width + 7) // 8, (height + 7) // 8, 1)
+        if self._projector is not None:
+            self._projector.discard_cached_id_texture(self.id_texture)
         self.last_id_upload_bytes = int(encoded.nbytes)
         self.last_id_repair_metrics = {
             "strategy": "full_reference_upload",
@@ -283,6 +340,8 @@ class GpuDepthPass:
             groups = min(65535, (len(texture_linear) - first + 63) // 64)
             shader.uniform_int("first_pixel", first)
             gpu.compute.dispatch(shader, groups, 1, 1)
+        if self._projector is not None:
+            self._projector.discard_cached_id_texture(self.id_texture)
         self._sparse_id_upload_initials = (pixel_initial, id_initial)
         self._sparse_id_upload_buffers = (pixel_buffer, id_buffer)
         self.last_id_upload_bytes = sparse_upload_bytes
@@ -407,6 +466,8 @@ class GpuDepthPass:
             "upload_bytes": int(clip.nbytes + ids.nbytes
                                  + q_planes.nbytes * 3 + q_origins_y.nbytes * 3),
             "readback_bytes": int(pixels.nbytes),
+            "native_id_readback_bytes": pixels.nbytes // 2,
+            "depth_readback_bytes": pixels.nbytes // 2,
             "triangles": int(len(tris)),
             "clipped_triangles": int(len(clip)),
             "backend": str(gpu.platform.backend_type_get()).lower(),

@@ -277,6 +277,72 @@ def _create_edge_run_shader(gpu):
     return gpu.shader.create_from_info(info)
 
 
+def _create_outline_shader(gpu):
+    info = gpu.types.GPUShaderCreateInfo()
+    info.local_group_size(64)
+    info.storage_buf(0, "ivec4", "probes[]", qualifiers={"READ"})
+    info.storage_buf(1, "uint", "depth_limits[]", qualifiers={"READ"})
+    info.sampler(0, "FLOAT_2D", "depth_img")
+    info.sampler(1, "UINT_2D", "depth_ids_img")
+    info.image(0, "R32UI", "UINT_2D", "outline_img", qualifiers={"WRITE"})
+    info.push_constant("INT", "segment_count")
+    info.push_constant("INT", "image_height")
+    info.push_constant("INT", "output_width")
+    info.compute_source(r"""
+        uint ordered_float(uint bits) {
+            if ((bits & 0x7fffffffu) == 0u) bits = 0u;
+            return (bits & 0x80000000u) != 0u ? ~bits : bits ^ 0x80000000u;
+        }
+        bool behind(ivec2 pixel, uint limit) {
+            ivec2 texel = ivec2(pixel.x, image_height - 1 - pixel.y);
+            if (texelFetch(depth_ids_img, texel, 0).r == 0u) return true;
+            uint depth = floatBitsToUint(texelFetch(depth_img, texel, 0).r);
+            return (depth & 0x7fffffffu) >= 0x7f800000u
+                   || ordered_float(depth) < limit;
+        }
+        void main() {
+            int i = int(gl_GlobalInvocationID.x);
+            if (i >= segment_count) return;
+            ivec4 p = probes[i];
+            uint limit = ordered_float(depth_limits[i]);
+            bool outline = behind(p.xy, limit) || behind(p.zw, limit);
+            imageStore(outline_img, ivec2(i % output_width, i / output_width),
+                       uvec4(outline ? 1u : 0u));
+        }
+    """)
+    return gpu.shader.create_from_info(info)
+
+
+def _create_first_hit_shader(gpu):
+    info = gpu.types.GPUShaderCreateInfo()
+    info.local_group_size(64, 1, 1)
+    info.sampler(0, "UINT_2D", "face_ids")
+    info.storage_buf(0, "ivec2", "points[]", qualifiers={"READ"})
+    info.storage_buf(1, "int", "offsets[]", qualifiers={"READ"})
+    info.storage_buf(2, "int", "first_hits[]", qualifiers={"WRITE"})
+    info.push_constant("IVEC2", "image_size")
+    info.push_constant("INT", "ray_count")
+    info.compute_source(r"""
+        void main() {
+            int ray = int(gl_GlobalInvocationID.x);
+            if (ray >= ray_count) return;
+            int start = offsets[ray];
+            int hit = -1;
+            for (int i = start; i < offsets[ray + 1]; ++i) {
+                ivec2 p = points[i];
+                if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, image_size))) continue;
+                ivec2 texel = ivec2(p.x, image_size.y - 1 - p.y);
+                if (texelFetch(face_ids, texel, 0).r != 0u) {
+                    hit = i - start;
+                    break;
+                }
+            }
+            first_hits[ray] = hit;
+        }
+    """)
+    return gpu.shader.create_from_info(info)
+
+
 class GpuVisibilityPass:
     """Evaluate visibility and stable visible-run boundaries on the GPU."""
 
@@ -288,6 +354,11 @@ class GpuVisibilityPass:
         self._run_output = None
         self._run_output_size = None
         self._edge_run_shader = None
+        self._outline_shader = None
+        self._outline_output = None
+        self.last_outline_metrics = {}
+        self._first_hit_shader = None
+        self.last_construction_metrics = {}
         self._run_count_buffer = None
         self._run_count_initial = None
         self.depth_texture = None
@@ -319,11 +390,142 @@ class GpuVisibilityPass:
         self._run_output = None
         self._run_output_size = None
         self._edge_run_shader = None
+        self._outline_shader = self._outline_output = None
+        self.last_outline_metrics = {}
+        self._first_hit_shader = None
+        self.last_construction_metrics = {}
         self._run_count_buffer = None
         self._run_count_initial = None
         self.depth_texture = None
         self.depth_id_texture = None
         gc.collect()
+
+    def first_occupied_samples(self, ids, points, offsets):
+        """Return the first occupied point along each ordered probe ray."""
+        import gpu
+
+        started = time.perf_counter()
+        ray_count = len(offsets) - 1
+        groups = (ray_count + 63) // 64
+        if ids is None:
+            self.last_construction_metrics = {"fallback_reason": "resident_camera_ids_unavailable"}
+            return None
+        if ray_count <= 0 or len(points) == 0:
+            self.last_construction_metrics = {
+                "resident": True, "rays": ray_count, "samples": len(points),
+                "upload_bytes": 0, "readback_bytes": 0, "total_ms": 0.0,
+            }
+            return np.full(ray_count, -1, dtype=np.int32)
+        if (points.ndim != 2 or points.shape[1] != 2 or points.dtype != np.int32
+                or offsets.ndim != 1 or offsets.dtype != np.int32
+                or offsets[0] != 0 or offsets[-1] != len(points)
+                or np.any(offsets[1:] < offsets[:-1])):
+            self.last_construction_metrics = {"fallback_reason": "invalid_construction_probe_table"}
+            return None
+        if groups > gpu.capabilities.max_work_group_count_get(0):
+            self.last_construction_metrics = {"fallback_reason": "ray_count_exceeds_dispatch_limit"}
+            return None
+        try:
+            ensure_context()
+            if self._first_hit_shader is None:
+                self._first_hit_shader = _create_first_hit_shader(gpu)
+            points_buffer = gpu.types.GPUStorageBuf(points)
+            offsets_buffer = gpu.types.GPUStorageBuf(offsets)
+            initial_hits = np.zeros((ray_count + 3) // 4 * 4, dtype=np.int32)
+            hits_buffer = gpu.types.GPUStorageBuf(initial_hits)
+            shader = self._first_hit_shader
+            shader.bind()
+            shader.uniform_sampler("face_ids", ids)
+            shader.storage_block("points", points_buffer)
+            shader.storage_block("offsets", offsets_buffer)
+            shader.storage_block("first_hits", hits_buffer)
+            shader.uniform_int("image_size", (ids.width, ids.height))
+            shader.uniform_int("ray_count", ray_count)
+            gpu.compute.dispatch(shader, groups, 1, 1)
+            hits = np.frombuffer(hits_buffer.read(), dtype=np.int32, count=ray_count).copy()
+        except Exception as exc:
+            # Blender's shader compiler can raise a plain Exception.
+            self.last_construction_metrics = {"fallback_reason": str(exc)}
+            return None
+        upload_bytes = points.nbytes + offsets.nbytes + initial_hits.nbytes
+        self.dispatches += 1
+        self.upload_bytes += upload_bytes
+        self.readback_bytes += initial_hits.nbytes
+        self.last_construction_metrics = {
+            "resident": True, "rays": ray_count, "samples": len(points),
+            "upload_bytes": upload_bytes, "readback_bytes": initial_hits.nbytes,
+            "total_ms": (time.perf_counter() - started) * 1000,
+        }
+        return hits
+
+    def classify_outlines(self, left_x, left_y, right_x, right_y, limit, width, height):
+        """Evaluate the two legacy side probes against the resident camera raster."""
+        import gpu
+
+        started = time.perf_counter()
+        count = len(limit)
+        if not count:
+            return np.zeros(0, dtype=bool)
+        if self.depth_texture is None or self.depth_id_texture is None:
+            return None
+        if ((self.depth_texture.width, self.depth_texture.height) != (width, height)
+                or (self.depth_id_texture.width, self.depth_id_texture.height) != (width, height)):
+            self.last_outline_metrics = {"fallback": "resident_depth_texture_dimensions_mismatch"}
+            return None
+        if not np.isfinite(limit).all():
+            self.last_outline_metrics = {"fallback": "nonfinite_depth_limit"}
+            return None
+        # For a float32 texel q, q < the float64 limit iff q < the first
+        # float32 value at or above the limit. Preserve the strict threshold.
+        with np.errstate(over="ignore", under="ignore"):
+            depth_limits = limit.astype(np.float32)
+            rounded_down = depth_limits < limit
+            depth_limits[rounded_down] = np.nextafter(depth_limits[rounded_down], np.float32(np.inf))
+        probes = np.column_stack((left_x, left_y, right_x, right_y)).astype(np.int32)
+        groups = (count + 63) // 64
+        output_width = min(groups * 64, 4096)
+        rows = (count + output_width - 1) // output_width
+        probes_buffer = limits_buffer = None
+        try:
+            ensure_context()
+            if groups > gpu.capabilities.max_work_group_count_get(0):
+                self.last_outline_metrics = {"fallback": "segment_count_exceeds_dispatch_limit"}
+                return None
+            if self._outline_shader is None:
+                self._outline_shader = _create_outline_shader(gpu)
+            if (self._outline_output is None or self._outline_output.width != output_width
+                    or self._outline_output.height < rows):
+                self._outline_output = gpu.types.GPUTexture((output_width, rows), format="R32UI")
+            probes_buffer = gpu.types.GPUStorageBuf(probes)
+            limits_buffer = gpu.types.GPUStorageBuf(depth_limits.view(np.uint32))
+            shader = self._outline_shader
+            shader.bind()
+            shader.storage_block("probes", probes_buffer)
+            shader.storage_block("depth_limits", limits_buffer)
+            shader.uniform_sampler("depth_img", self.depth_texture)
+            shader.uniform_sampler("depth_ids_img", self.depth_id_texture)
+            shader.image("outline_img", self._outline_output)
+            shader.uniform_int("segment_count", count)
+            shader.uniform_int("image_height", height)
+            shader.uniform_int("output_width", output_width)
+            gpu.compute.dispatch(shader, groups, 1, 1)
+            raw = self._outline_output.read()
+            flags = np.frombuffer(raw, dtype=np.uint32, count=count).astype(bool)
+        except (RuntimeError, ValueError, TypeError) as exc:
+            self.last_outline_metrics = {"fallback": str(exc)}
+            return None
+        finally:
+            probes_buffer = limits_buffer = None
+        upload_bytes = probes.nbytes + depth_limits.nbytes
+        readback_bytes = output_width * self._outline_output.height * 4
+        self.dispatches += 1
+        self.upload_bytes += upload_bytes
+        self.readback_bytes += readback_bytes
+        self.last_outline_metrics = {
+            "segments": count, "upload_bytes": upload_bytes, "readback_bytes": readback_bytes,
+            "total_ms": (time.perf_counter() - started) * 1000,
+        }
+        return flags
 
     def __call__(self, sx, sy, sq, on, zbuf, width, height, perspective):
         import gpu
@@ -453,16 +655,14 @@ class GpuVisibilityPass:
                     with framebuffer.bind():
                         raw = framebuffer.read_color(
                             0, 0, read_width, rows, 1, 0, "FLOAT")
-                    records = np.frombuffer(
-                        raw, dtype=np.float32, count=read_width * rows).copy()
+                    records = np.frombuffer(raw, dtype=np.float32, count=record_count).copy()
                 finally:
                     framebuffer = None
-                records = records[records != 0.0]
                 output_readback_bytes = int(read_width * rows * 4)
             events = np.rint(records).astype(np.int64, copy=False)
             starts = np.sort(events[events > 0] - 1)
             ends = np.sort(-events[events < 0] - 1)
-            if len(starts) != len(ends):
+            if len(starts) * 2 != record_count or len(starts) != len(ends):
                 raise RuntimeError("GPU run boundary counts disagree")
             self.run_upload_bytes += int(samples.nbytes + depth.nbytes)
             count_readback_bytes = np.dtype(np.uint32).itemsize
@@ -604,16 +804,14 @@ class GpuVisibilityPass:
                     with framebuffer.bind():
                         raw = framebuffer.read_color(
                             0, 0, read_width, rows, 1, 0, "FLOAT")
-                    records = np.frombuffer(
-                        raw, dtype=np.float32, count=read_width * rows).copy()
+                    records = np.frombuffer(raw, dtype=np.float32, count=record_count).copy()
                 finally:
                     framebuffer = None
-                records = records[records != 0.0]
                 output_readback_bytes = int(read_width * rows * 4)
             events = np.rint(records).astype(np.int64, copy=False)
             run_starts = np.sort(events[events > 0] - 1)
             run_ends = np.sort(-events[events < 0] - 1)
-            if len(run_starts) != len(run_ends):
+            if len(run_starts) * 2 != record_count or len(run_starts) != len(run_ends):
                 raise RuntimeError("GPU run boundary counts disagree")
             count_readback_bytes = np.dtype(np.uint32).itemsize
             compact_readback = count_readback_bytes + output_readback_bytes

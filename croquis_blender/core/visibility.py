@@ -30,6 +30,7 @@ _NEAR = np.array([0.0, 0.0, 1.0, 1.0])
 _IN_FRONT = 0.004
 #: A side is "well behind" (an outline) past this share of the depth.
 _BEHIND = 0.03
+DEPTH_BUCKET_SIDES = (2, 4, 8, 16, 32)
 
 
 def clip_matrix(camera) -> np.ndarray:
@@ -77,6 +78,20 @@ def _clip_triangles(C: np.ndarray):
     return np.concatenate(out), np.concatenate(src).astype(np.int64)
 
 
+def depth_raster_inputs(tris, M, width, height, persp):
+    """Project and clip faces once, preserving the reference raster order."""
+    C, src = _clip_triangles(to_clip(tris.reshape(-1, 3), M).reshape(-1, 3, 4))
+    X, Y, Q = _screen(C, width, height, persp)
+    x0 = np.clip(np.floor(X.min(axis=1)).astype(np.int64), 0, width)
+    x1 = np.clip(np.ceil(X.max(axis=1)).astype(np.int64) + 1, 0, width)
+    y0 = np.clip(np.floor(Y.min(axis=1)).astype(np.int64), 0, height)
+    y1 = np.clip(np.ceil(Y.max(axis=1)).astype(np.int64) + 1, 0, height)
+    area = ((X[:, 1] - X[:, 0]) * (Y[:, 2] - Y[:, 0])
+            - (X[:, 2] - X[:, 0]) * (Y[:, 1] - Y[:, 0]))
+    live = (x1 > x0) & (y1 > y0) & (np.abs(area) > 1e-12)
+    return (X, Y, Q, area), (x0, y0, x1, y1), live, src
+
+
 def depth_buffer(tris: np.ndarray, M: np.ndarray, width: int, height: int,
                  persp: bool, include_index: bool = True):
     """``(zbuf, index)``: the nearness q of the nearest surface at every
@@ -86,24 +101,15 @@ def depth_buffer(tris: np.ndarray, M: np.ndarray, width: int, height: int,
     index = np.full((height, width), -1, dtype=np.int64) if include_index else None
     if not len(tris):
         return zbuf, index
-    C, src = _clip_triangles(to_clip(tris.reshape(-1, 3), M).reshape(-1, 3, 4))
-    if not len(C):
-        return zbuf, index
-    X, Y, Q = _screen(C, width, height, persp)
-    x0 = np.clip(np.floor(X.min(axis=1)).astype(np.int64), 0, width)
-    x1 = np.clip(np.ceil(X.max(axis=1)).astype(np.int64) + 1, 0, width)
-    y0 = np.clip(np.floor(Y.min(axis=1)).astype(np.int64), 0, height)
-    y1 = np.clip(np.ceil(Y.max(axis=1)).astype(np.int64) + 1, 0, height)
-    area = ((X[:, 1] - X[:, 0]) * (Y[:, 2] - Y[:, 0])
-            - (X[:, 2] - X[:, 0]) * (Y[:, 1] - Y[:, 0]))
-    live = (x1 > x0) & (y1 > y0) & (np.abs(area) > 1e-12)
+    (X, Y, Q, area), (x0, y0, x1, y1), live, src = depth_raster_inputs(
+        tris, M, width, height, persp)
     # Small triangles, the most of a detailed model, all at once: every one
     # tested on the pixels of a square that holds its box.
     side = np.maximum(x1 - x0, y1 - y0)
     zf = zbuf.reshape(-1)
     xf = index.reshape(-1) if index is not None else None
     done = ~live
-    for S in (2, 4, 8, 16, 32):
+    for S in DEPTH_BUCKET_SIDES:
         group = np.nonzero(live & ~done & (side <= S))[0]
         done[group] = True
         oy, ox = np.divmod(np.arange(S * S), S)
@@ -163,6 +169,47 @@ def depth_buffer(tris: np.ndarray, M: np.ndarray, width: int, height: int,
         if index is not None:
             index[y0[t]:y1[t], x0[t]:x1[t]][nearer] = src[t]
     return zbuf, index
+
+
+def disjoint_depth_candidates(tris, M, gpu_ids, candidate_faces):
+    """Find face IDs safe to rasterize without the other scene geometry.
+
+    Include both the CPU projection and any pixels the GPU already assigned to
+    candidates in the tested region. A noncandidate that could cover any part
+    of it might occlude a candidate or appear where a GPU candidate disappears.
+    Leave clipping and intersecting bounds to the full reference raster.
+    """
+    selected = np.flatnonzero(candidate_faces)
+    if not len(selected) or len(selected) == len(tris):
+        return None
+    if gpu_ids.min() < -1 or gpu_ids.max() >= len(tris):
+        return None
+
+    height, width = gpu_ids.shape
+    clip = to_clip(tris, M)
+    if (not np.isfinite(clip).all() or np.any(clip[..., 3] <= 0)
+            or np.any(clip[..., 2] + clip[..., 3] < 0)):
+        return None
+    x, y, _ = _screen(clip, width, height, False)
+    if not (np.isfinite(x).all() and np.isfinite(y).all()):
+        return None
+    # Use the CPU rasterizer's pixel bounds before clipping to the image.
+    left = np.clip(np.floor(x.min(axis=1)), 0, width)
+    right = np.clip(np.ceil(x.max(axis=1)) + 1, 0, width)
+    top = np.clip(np.floor(y.min(axis=1)), 0, height)
+    bottom = np.clip(np.ceil(y.max(axis=1)) + 1, 0, height)
+    x0, x1 = left[selected].min(), right[selected].max()
+    y0, y1 = top[selected].min(), bottom[selected].max()
+    gpu_candidates = (gpu_ids >= 0) & candidate_faces[gpu_ids]
+    rows = np.flatnonzero(gpu_candidates.any(axis=1))
+    if len(rows):
+        cols = np.flatnonzero(gpu_candidates.any(axis=0))
+        x0, x1 = min(x0, cols[0]), max(x1, cols[-1] + 1)
+        y0, y1 = min(y0, rows[0]), max(y1, rows[-1] + 1)
+    intersects = (right > x0) & (left < x1) & (bottom > y0) & (top < y1)
+    if np.any(intersects & ~candidate_faces):
+        return None
+    return selected, gpu_candidates
 
 
 def _clip_segments(A: np.ndarray, B: np.ndarray):
@@ -232,7 +279,7 @@ def _clip_to_frame(ax, ay, bx, by, width: int, height: int, margin: float = 1.0)
 
 
 def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp,
-                    sample_visibility=None, zbuf=None):
+                    sample_visibility=None, zbuf=None, depth_readback=None):
     """The visible pieces of a batch of screen segments sampled ``n`` times
     each: ``(segs (k, 4), mid (k, 3))``, the middle sample's x, y, q."""
     edge_run_provider = getattr(sample_visibility, "visible_runs_from_edges", None)
@@ -259,6 +306,8 @@ def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp,
             mid = points_at((starts + ends) // 2)
             return segs, mid
 
+    if zbuf is None and depth_readback is not None:
+        zbuf = depth_readback()
     ids = np.repeat(np.arange(len(n)), n)
     first = np.repeat(np.cumsum(n) - n, n)
     t = (np.arange(len(ids)) - first) / np.repeat(n - 1, n)
@@ -315,16 +364,27 @@ def _visible_pieces(ax, ay, aq, bx, by, bq, n, far3, width, height, persp,
 
 
 def visible_lines(geom, camera, width: int, height: int, step: float = 1.0,
-                  zbuf=None, sample_visibility=None):
+                  zbuf=None, sample_visibility=None, depth_readback=None):
     """The visible parts of the view's edges, as ``(segs, outline)``: segs
     (N, 4) in pixels (x0, y0, x1, y1), outline (N,) True where the model
     ends on one side of the line. ``zbuf``: :func:`depth_buffer`'s, when
-    the caller has it already."""
+    the caller has it already. With resident visibility, ``depth_readback``
+    materializes the same raster on demand for the legacy fallback."""
     persp = bool(camera.perspective)
     M = clip_matrix(camera)
-    if zbuf is None:
-        tris = np.asarray(geom[0], dtype=np.float64).reshape(-1, 3, 3)
-        zbuf, _index = depth_buffer(tris, M, width, height, persp)
+
+    def require_depth():
+        nonlocal zbuf
+        if zbuf is None:
+            if depth_readback is None:
+                tris = np.asarray(geom[0], dtype=np.float64).reshape(-1, 3, 3)
+                zbuf, _index = depth_buffer(tris, M, width, height, persp)
+            else:
+                zbuf = depth_readback()
+        return zbuf
+
+    if depth_readback is None or sample_visibility is None:
+        require_depth()
     # The farthest surface in each pixel's 3×3: an occluder must cover the
     # whole neighbourhood to hide an edge (an edge's own pixels straddle
     # its faces).
@@ -367,11 +427,13 @@ def visible_lines(geom, camera, width: int, height: int, step: float = 1.0,
         sl = slice(lo, hi)
         parts.append(_visible_pieces(ax[sl], ay[sl], aq[sl], bx[sl], by[sl], bq[sl],
                                      n[sl], far3, width, height, persp,
-                                     sample_visibility, zbuf))
+                                     sample_visibility, zbuf, require_depth))
         lo = hi
     if not parts:
         return np.empty((0, 4)), np.zeros(0, dtype=bool)
     segs = np.concatenate([p[0] for p in parts])
+    if not len(segs):
+        return segs, np.zeros(0, dtype=bool)
     mx, my, mq = (np.concatenate([p[1][:, k] for p in parts]) for k in range(3))
     # Outline: test both sides a few pixels off the middle of each piece.
     dx, dy = segs[:, 2] - segs[:, 0], segs[:, 3] - segs[:, 1]
@@ -380,13 +442,21 @@ def visible_lines(geom, camera, width: int, height: int, step: float = 1.0,
     off = max(2.0, 3.0 * height / 1000.0)
     nx, ny = -dy / ln * off, dx / ln * off
 
-    def side(sgn):
-        x = np.clip((mx + sgn * nx).astype(np.int64), 0, width - 1)
-        y = np.clip((my + sgn * ny).astype(np.int64), 0, height - 1)
-        q = zbuf[y, x]
-        return ~np.isfinite(q) | (q < mq - _BEHIND * np.abs(mq))
+    left_x = np.clip((mx + nx).astype(np.int64), 0, width - 1)
+    left_y = np.clip((my + ny).astype(np.int64), 0, height - 1)
+    right_x = np.clip((mx - nx).astype(np.int64), 0, width - 1)
+    right_y = np.clip((my - ny).astype(np.int64), 0, height - 1)
+    limit = mq - _BEHIND * np.abs(mq)
+    classify = getattr(sample_visibility, "classify_outlines", None)
+    if zbuf is None and classify is not None:
+        outline = classify(left_x, left_y, right_x, right_y, limit, width, height)
+        if outline is not None:
+            return segs, outline
 
-    outline = side(1.0) | side(-1.0)
+    depth = require_depth()
+    left = depth[left_y, left_x]
+    right = depth[right_y, right_x]
+    outline = ~np.isfinite(left) | ~np.isfinite(right) | (left < limit) | (right < limit)
     return segs, outline
 
 

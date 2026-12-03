@@ -11,6 +11,20 @@ from collections import OrderedDict
 import numpy as np
 
 
+def _read_camera_buffers(framebuffer, width, height, readback_depth):
+    depth = None
+    if readback_depth:
+        pixels = np.asarray(framebuffer.read_color(
+            0, 0, width, height, 1, 0, 'FLOAT'), dtype=np.float32).reshape(height, width)
+    ids = np.asarray(framebuffer.read_color(
+        0, 0, width, height, 1, 1, 'UINT'), dtype=np.uint32).reshape(height, width)
+    index = ids[::-1].astype(np.int64)
+    index -= 1
+    if readback_depth:
+        depth = np.where(index >= 0, pixels[::-1], -np.inf).astype(np.float64)
+    return depth, index
+
+
 _PREPARE = r"""
 void main() {
     uint i = uint(first_triangle) + gl_GlobalInvocationID.x;
@@ -118,6 +132,15 @@ class GpuProjector:
         self._framebuffer = self._color = self._id_texture = self._depth = None
         self._compute = self._draw = None
         self._key = self._bounds = None
+
+    def discard_cached_id_texture(self, id_texture):
+        """Evict the raster result whose resident IDs have been modified."""
+        for key, result in self._result_cache.items():
+            if result[4] is id_texture:
+                del self._result_cache[key]
+                self._result_cache_cpu_bytes -= result[-2]
+                self._result_cache_gpu_bytes -= result[-1]
+                return
 
     def _geometry(self, triangles, key):
         import gpu
@@ -245,7 +268,7 @@ class GpuProjector:
         return buffer, size, False
 
     def render_local(self, instances, matrix, width, height, perspective,
-                     geometry_key=None, readback=True):
+                     geometry_key=None, readback=True, readback_depth=True):
         """Render local mesh assets with per-instance matrices.
 
         Mesh coordinates and indices remain in context-owned GPU buffers.
@@ -271,7 +294,7 @@ class GpuProjector:
             try:
                 hash(geometry_key)
                 cache_key = (geometry_key, local_state, ensure.tobytes(order='C'),
-                             width, height, bool(perspective))
+                             width, height, bool(perspective), readback, readback_depth)
             except (TypeError, ValueError):
                 cache_key = None
         if cache_key is not None:
@@ -288,7 +311,8 @@ class GpuProjector:
                     'local_mesh_cache_hits': len(live_instances),
                     'local_mesh_cache_misses': 0, 'local_mesh_upload_bytes': 0,
                     'instance_count': len(live_instances), 'instance_uniform_bytes': 0,
-                    'upload_bytes': 0, 'readback_bytes': 0,
+                    'upload_bytes': 0, 'readback_bytes': 0, 'depth_readback_bytes': 0,
+                    'native_id_readback_bytes': 0,
                     'triangles': triangle_count,
                     'backend': gpu.platform.backend_type_get().lower(),
                     'cpu_fallback': False, 'result_cache_hit': True,
@@ -389,7 +413,7 @@ class GpuProjector:
         z_scale = min(1.0, 2.0 / (scene_max_ratio * (1.0 + 1e-6)))
         old = (gpu.state.viewport_get(), gpu.state.depth_test_get(),
                gpu.state.depth_mask_get(), gpu.state.blend_get())
-        pixels = id_pixels = None
+        depth = index = None
         try:
             with framebuffer.bind():
                 gpu.state.viewport_set(0, 0, width, height)
@@ -416,31 +440,22 @@ class GpuProjector:
                     draw.uniform_int('triangle_id_offset', int(instance.triangle_offset))
                     resource['batch'].draw(draw)
                 if readback:
-                    pixels = np.asarray(framebuffer.read_color(
-                        0, 0, width, height, 1, 0, 'FLOAT'), dtype=np.float32).reshape(
-                            height, width)[::-1].copy()
-                    id_pixels = np.asarray(framebuffer.read_color(
-                        0, 0, width, height, 1, 1, 'UINT'), dtype=np.uint32).reshape(
-                            height, width)[::-1].copy()
+                    depth, index = _read_camera_buffers(framebuffer, width, height, readback_depth)
         finally:
             gpu.state.viewport_set(*old[0])
             gpu.state.depth_test_set(old[1])
             gpu.state.depth_mask_set(old[2])
             gpu.state.blend_set(old[3])
 
-        if readback:
-            live = id_pixels != 0
-            depth = np.where(live, pixels, -np.inf).astype(np.float64)
-            index = np.where(live, id_pixels.astype(np.int64) - 1, -1)
-            cpu_bytes = int(depth.nbytes + index.nbytes)
-        else:
-            depth = index = None
-            cpu_bytes = 0
+        cpu_bytes = (0 if depth is None else depth.nbytes) + (0 if index is None else index.nbytes)
+        depth_readback_bytes = width * height * 4 if depth is not None else 0
         gpu_bytes = int(width * height * 12)
-        if (readback and cache_key is not None and cpu_bytes <= _RESULT_CACHE_CPU_BYTES
+        if (cache_key is not None and cpu_bytes <= _RESULT_CACHE_CPU_BYTES
                 and gpu_bytes <= _RESULT_CACHE_GPU_BYTES):
-            depth.setflags(write=False)
-            index.setflags(write=False)
+            if depth is not None:
+                depth.setflags(write=False)
+            if index is not None:
+                index.setflags(write=False)
             self._result_cache[cache_key] = (
                 depth, index, framebuffer, color, id_texture, depth_texture,
                 triangle_count, cpu_bytes, gpu_bytes)
@@ -467,8 +482,9 @@ class GpuProjector:
             'instance_uniform_bytes': instance_uniform_bytes,
             'upload_bytes': int(geometry_upload_bytes + workspace_init_bytes
                                 + instance_uniform_bytes),
-            'readback_bytes': (int(pixels.nbytes + id_pixels.nbytes)
-                               if readback else 0),
+            'depth_readback_bytes': depth_readback_bytes,
+            'native_id_readback_bytes': width * height * 4 if readback else 0,
+            'readback_bytes': (width * height * 4 if readback else 0) + depth_readback_bytes,
             'triangles': triangle_count,
             'triangle_id_format': 'R32UI',
             'backend': gpu.platform.backend_type_get().lower(),
@@ -479,11 +495,12 @@ class GpuProjector:
                        'q_plane_preparation': 'gpu_compute_fp64'}}, color
 
     def render(self, triangles, matrix, width, height, perspective, geometry_key=None,
-               local_instances=None, readback=True):
+               local_instances=None, readback=True, readback_depth=True):
         import gpu
         if local_instances is not None:
             return self.render_local(local_instances, matrix, width, height,
-                                     perspective, geometry_key, readback=readback)
+                                     perspective, geometry_key, readback=readback,
+                                     readback_depth=readback_depth)
         started=time.perf_counter()
         matrix=np.array(matrix,dtype=np.float64).reshape(4,4)
         width, height = int(width), int(height)
@@ -492,7 +509,8 @@ class GpuProjector:
             try:
                 hash(geometry_key)
                 cache_key = (geometry_key, matrix.shape, matrix.dtype.str,
-                             matrix.tobytes(order='C'), width, height, bool(perspective))
+                             matrix.tobytes(order='C'), width, height, bool(perspective),
+                             readback, readback_depth)
             except (TypeError, ValueError):
                 # Unhashable/ambiguous caller keys are not safe cache identities.
                 cache_key = None
@@ -505,7 +523,8 @@ class GpuProjector:
                 self._id_texture = id_texture
                 metrics={'total_ms':(time.perf_counter()-started)*1000,
                          'projection':'gpu_fp64','geometry_cache_hit':True,
-                         'upload_bytes':0,'readback_bytes':0,
+                         'upload_bytes':0,'readback_bytes':0,'depth_readback_bytes':0,
+                         'native_id_readback_bytes':0,
                          'triangles':triangle_count,
                          'backend':gpu.platform.backend_type_get().lower(),
                          'cpu_fallback':False,'result_cache_hit':True,
@@ -571,6 +590,7 @@ class GpuProjector:
         draw.uniform_float('half_size',(width*.5,height*.5))
         draw.uniform_int('triangle_id_offset', 0)
         old=(gpu.state.viewport_get(),gpu.state.depth_test_get(),gpu.state.depth_mask_get(),gpu.state.blend_get())
+        depth = index = None
         try:
             with framebuffer.bind():
                 gpu.state.viewport_set(0,0,width,height)
@@ -578,27 +598,18 @@ class GpuProjector:
                 framebuffer.clear(color=(0,0,0,0),depth=1.0)
                 self._batch.draw(draw)
                 if readback:
-                    pixels=np.asarray(framebuffer.read_color(
-                        0,0,width,height,1,0,'FLOAT'),dtype=np.float32).reshape(
-                            height,width)[::-1].copy()
-                    id_pixels=np.asarray(framebuffer.read_color(
-                        0,0,width,height,1,1,'UINT'),dtype=np.uint32).reshape(
-                            height,width)[::-1].copy()
+                    depth, index = _read_camera_buffers(framebuffer, width, height, readback_depth)
         finally:
             gpu.state.viewport_set(*old[0]);gpu.state.depth_test_set(old[1]);gpu.state.depth_mask_set(old[2]);gpu.state.blend_set(old[3])
-        if readback:
-            live=id_pixels!=0
-            depth=np.where(live,pixels,-np.inf).astype(np.float64)
-            index=np.where(live,id_pixels.astype(np.int64)-1,-1)
-            cpu_bytes=int(depth.nbytes+index.nbytes)
-        else:
-            depth=index=None
-            cpu_bytes=0
+        cpu_bytes = (0 if depth is None else depth.nbytes) + (0 if index is None else index.nbytes)
+        depth_readback_bytes = width * height * 4 if depth is not None else 0
         gpu_bytes=int(width*height*12)
-        if (readback and cache_key is not None and cpu_bytes <= _RESULT_CACHE_CPU_BYTES
+        if (cache_key is not None and cpu_bytes <= _RESULT_CACHE_CPU_BYTES
                 and gpu_bytes <= _RESULT_CACHE_GPU_BYTES):
-            depth.setflags(write=False)
-            index.setflags(write=False)
+            if depth is not None:
+                depth.setflags(write=False)
+            if index is not None:
+                index.setflags(write=False)
             self._result_cache[cache_key]=(depth,index,framebuffer,color,id_texture,depth_texture,
                                            self._count,cpu_bytes,gpu_bytes)
             self._result_cache_cpu_bytes += cpu_bytes
@@ -611,7 +622,9 @@ class GpuProjector:
                 self._result_cache_gpu_bytes -= old[-1]
         metrics={'total_ms':(time.perf_counter()-started)*1000,'projection':'gpu_fp64',
                  'geometry_cache_hit':cached,'upload_bytes':upload+state.nbytes,
-                 'readback_bytes':(pixels.nbytes+id_pixels.nbytes if readback else 0),
+                 'depth_readback_bytes':depth_readback_bytes,
+                 'native_id_readback_bytes':width * height * 4 if readback else 0,
+                 'readback_bytes':(width * height * 4 if readback else 0) + depth_readback_bytes,
                  'triangle_id_format':'R32UI',
                  'result_cache_hit':False,'result_cache_hits':self.result_cache_hits,
                  'result_cache_misses':self.result_cache_misses,

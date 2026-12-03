@@ -27,7 +27,7 @@ try:
     if requested and requested.lower() != result["backend_effective"]:
         raise RuntimeError(f"requested {requested}, got {result['backend_effective']}")
 
-    from croquis_blender.core import visibility
+    from croquis_blender.core import compose, visibility
     from croquis_blender.rendering.gpu.visibility import GpuVisibilityPass
 
     visibility_pass = GpuVisibilityPass()
@@ -96,6 +96,55 @@ try:
                          (height + 7) // 8, 1)
     visibility_pass.depth_texture = depth_texture
     visibility_pass.depth_id_texture = depth_id_texture
+    construction_segments = np.array([
+        [4.0, 7.0, 55.0, 7.0], [5.0, 44.0, 50.0, 44.0],
+        [8.0, 15.0, 42.0, 39.0], [57.0, 12.0, 12.0, 32.0],
+    ])
+    construction_length = np.hypot(
+        construction_segments[:, 2] - construction_segments[:, 0],
+        construction_segments[:, 3] - construction_segments[:, 1])
+    scale = height / 1000.0
+    probe_points, probe_offsets = compose._construction_probe_table(
+        construction_segments, construction_length, scale, 1.0)
+    resident_hits = visibility_pass.first_occupied_samples(
+        depth_id_texture, probe_points, probe_offsets)
+    expected_hits = np.full(len(probe_offsets) - 1, -1, dtype=np.int32)
+    for ray, (start, end) in enumerate(zip(probe_offsets[:-1], probe_offsets[1:])):
+        for sample, (x, y) in enumerate(probe_points[start:end]):
+            if 0 <= x < width and 0 <= y < height and zbuf[y, x] >= 0:
+                expected_hits[ray] = sample
+                break
+    if not np.array_equal(resident_hits, expected_hits):
+        raise AssertionError(
+            f"resident construction hit indices differ from CPU: "
+            f"{resident_hits.tolist()} != {expected_hits.tolist()}")
+    hit_rays = int(np.count_nonzero(expected_hits >= 0))
+    miss_rays = int(np.count_nonzero(expected_hits < 0))
+    if hit_rays == 0 or miss_rays == 0:
+        raise AssertionError(
+            f"construction fixture must include hit and miss rays, got "
+            f"{hit_rays} hits and {miss_rays} misses")
+    cpu_index = np.where(zbuf >= 0, 0, -1).astype(np.int64)
+    cpu_construction = compose.construction_strokes(
+        construction_segments, height, width, 0.7, index=cpu_index)
+    resident_construction = compose.construction_strokes(
+        construction_segments, height, width, 0.7,
+        first_hit_provider=lambda points, offsets: visibility_pass.first_occupied_samples(
+            depth_id_texture, points, offsets))
+    if len(cpu_construction) != len(resident_construction) or any(
+            not np.array_equal(cpu.outline, resident.outline)
+            or cpu.opacity != resident.opacity
+            for cpu, resident in zip(cpu_construction, resident_construction)):
+        raise AssertionError("resident construction visibility changed stroke geometry or opacity")
+    if compose.construction_strokes(
+            construction_segments, height, width, 0.7,
+            first_hit_provider=lambda *_args: None) is not None:
+        raise AssertionError("failed resident probes did not request the legacy construction path")
+    result["cases"]["resident_construction_visibility"] = {
+        "rays": int(len(expected_hits)), "hit_rays": hit_rays,
+        "miss_rays": miss_rays, "samples": int(len(probe_points)),
+        "first_hits_exact": True, "stroke_geometry_and_opacity_exact": True,
+    }
     for perspective in (False, True):
         gpu_piece = visibility._visible_pieces(
             ax, ay, aq, bx, by, bq, counts, far3, width, height, perspective,
@@ -156,7 +205,7 @@ try:
             f"edge={visibility_pass.run_edge_upload_bytes}, "
             f"legacy={visibility_pass.run_full_sample_upload_bytes}, "
             f"depth={visibility_pass.run_depth_upload_bytes}")
-    result.update({"status": "passed", "diagnostics": {
+    result["diagnostics"] = {
         "visibility_dispatches": visibility_pass.dispatches,
         "run_dispatches": visibility_pass.run_dispatches,
         "upload_bytes": visibility_pass.upload_bytes,
@@ -174,7 +223,62 @@ try:
         "run_last_ms": visibility_pass.run_last_ms,
         "run_total_ms": visibility_pass.run_total_ms,
         "gpu_path_exercised": visibility_pass.run_dispatches > 0,
-    }})
+    }
+
+    # The second result spans two rows and reuses the first result's texture.
+    # Pixels after the new record count still contain old endpoint records.
+    edge_count = 2400
+    visible_count = 2200
+    edge_x = np.ones(edge_count)
+    edge_y = np.ones(edge_count)
+    edge_q = np.ones(edge_count)
+    edge_counts = np.full(edge_count, 2, dtype=np.int64)
+    edge_ids = np.repeat(np.arange(edge_count, dtype=np.int64), 2)
+    for resident in (False, True):
+        for visible in (edge_count, visible_count):
+            edge_x[visible:] = -8.0
+            if resident:
+                endpoints = visibility_pass.visible_runs_from_edges(
+                    edge_x, edge_y, edge_q, edge_x + 0.5, edge_y, edge_q,
+                    edge_counts, zbuf, width, height, False)
+            else:
+                sample_x = (edge_x[:, None] + np.array([0.0, 0.5])).reshape(-1)
+                endpoints = visibility_pass.visible_runs(
+                    sample_x, np.repeat(edge_y, 2), np.repeat(edge_q, 2),
+                    edge_ids, zbuf, width, height, False)
+            starts = np.arange(0, 2 * visible, 2)
+            if (endpoints is None or not np.array_equal(endpoints[0], starts)
+                    or not np.array_equal(endpoints[1], starts + 1)):
+                raise AssertionError(
+                    f"compact output included stale endpoints: resident={resident}, visible={visible}, "
+                    f"returned={None if endpoints is None else len(endpoints[0])}")
+            edge_x.fill(1.0)
+    result["cases"]["reused_multirow_output"] = {
+        "initial_records": 2 * edge_count, "next_records": 2 * visible_count,
+        "legacy_and_resident_endpoints_exact": True,
+    }
+
+    # An R32F texel can match the limit except for a single float64 step.
+    # Also exercise a background probe and bottom-left texture addressing.
+    surface_q = np.float64(np.float32(zbuf[8, 10]))
+    limits = np.array([surface_q, np.nextafter(surface_q, np.inf),
+                       np.nextafter(surface_q, -np.inf), -3.0, 2.0])
+    left_x = np.array([10, 10, 10, 10, 10])
+    left_y = np.full(5, 8)
+    right_x = np.array([12, 12, 12, 0, 32])
+    right_y = np.array([8, 8, 8, height - 1, 35])
+    left_depth = zbuf[left_y, left_x].astype(np.float32).astype(np.float64)
+    right_depth = zbuf[right_y, right_x].astype(np.float32).astype(np.float64)
+    expected_outlines = (~np.isfinite(left_depth) | ~np.isfinite(right_depth)
+                         | (left_depth < limits) | (right_depth < limits))
+    actual_outlines = visibility_pass.classify_outlines(
+        left_x, left_y, right_x, right_y, limits, width, height)
+    if not np.array_equal(actual_outlines, expected_outlines):
+        raise AssertionError(f"resident outline probes changed the CPU decision: {actual_outlines}")
+    result["cases"]["resident_outline_thresholds"] = {
+        "exact": True, "outlines": expected_outlines.tolist(),
+    }
+    result["status"] = "passed"
 except Exception as exc:
     result["error"] = repr(exc)
     result["traceback"] = traceback.format_exc()

@@ -26,6 +26,7 @@ out = Path(os.environ['CROQUIS_TEST_OUT'])
 out.mkdir(parents=True, exist_ok=True)
 report = {'status': 'failed', 'scope': 'saved_project_colour_marker_cpu_gpu_differential'}
 renderer = layers = tex = raster_only = reference_stroke_pass = None
+gpu_maps = {}
 try:
     scene = bpy.context.scene
     graph = bpy.context.evaluated_depsgraph_get()
@@ -47,7 +48,6 @@ try:
     report['cpu_seconds'] = time.perf_counter()-started
     (out/'cpu-reference.png').write_bytes(vector.png_bytes(expected))
     renderer = GpuRenderer()
-    gpu_maps = {}
     original_paint = renderer.paint_pass.render
     def capture_gpu(values, **kwargs):
         gpu_maps.update(kwargs)
@@ -108,9 +108,12 @@ except Exception as exc:
     report['error'] = repr(exc)
     report['traceback'] = traceback.format_exc()
 finally:
+    # The captured paint arguments retain the resident face-map texture.
+    gpu_maps.clear()
+    layers = tex = raster_only = None
     if renderer: renderer.close()
     if reference_stroke_pass: reference_stroke_pass.close()
-    renderer = layers = tex = raster_only = reference_stroke_pass = None
+    renderer = reference_stroke_pass = None
     sv.unregister()
     gc.collect()
     (out/'saved-project-comparison.json').write_text(json.dumps(report, indent=2), encoding='utf-8')

@@ -16,6 +16,22 @@ from ...core.drawing import INK
 _COVERAGE_CACHE_ENTRIES = 2
 _COVERAGE_CACHE_GPU_BYTES = 32 * 1024 * 1024
 _COVERAGE_CACHE_CPU_BYTES = 64 * 1024 * 1024
+_PAPER_CACHE_ENTRIES = 2
+_PAPER_CACHE_GPU_BYTES = 64 * 1024 * 1024
+
+
+def _create_paper_copy_shader(gpu):
+    info = gpu.types.GPUShaderCreateInfo()
+    info.local_group_size(8, 8, 1)
+    info.sampler(0, 'FLOAT_2D', 'paper_img')
+    info.image(0, 'RGBA32F', 'FLOAT_2D', 'target_img', qualifiers={'WRITE'})
+    info.push_constant('IVEC2', 'image_size')
+    info.compute_source(r'''void main() {
+        ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+        if (p.x >= image_size.x || p.y >= image_size.y) return;
+        imageStore(target_img, p, texelFetch(paper_img, p, 0));
+    }''')
+    return gpu.shader.create_from_info(info)
 
 
 _COVERAGE_SOURCE = r"""
@@ -254,6 +270,10 @@ class GpuStrokePass:
         self._batch_shader = None
         self.batch_threshold = batch_threshold
         self._coverage_composite = None
+        self._paper_copy_shader = None
+        self._paper_cache = OrderedDict()
+        self._paper_cache_gpu_bytes = 0
+        self._paper_cache_hit = False
         self._coverage_cache = OrderedDict()
         self._coverage_cache_gpu_bytes = 0
         self._coverage_cache_cpu_bytes = 0
@@ -269,11 +289,40 @@ class GpuStrokePass:
         self._fill_composite_shader = None
         self._batch_shader = None
         self._coverage_composite = None
+        self._paper_copy_shader = None
+        self._paper_cache.clear()
+        self._paper_cache_gpu_bytes = 0
+        self._paper_cache_hit = False
         self._coverage_cache.clear()
         self._coverage_cache_gpu_bytes = 0
         self._coverage_cache_cpu_bytes = 0
         self._coverage_cache_hit = False
         gc.collect()
+
+    def _paper_texture(self, gpu, sheet):
+        key = id(sheet)
+        cached = self._paper_cache.get(key)
+        if cached is not None and cached[0] is sheet:
+            self._paper_cache.move_to_end(key)
+            self._paper_cache_hit = True
+            return cached[1], 0
+
+        height, width = sheet.shape[:2]
+        rgba = np.empty((height, width, 4), dtype=np.float32)
+        rgba[:, :, :3] = np.asarray(sheet, dtype=np.float32) / np.float32(255.0)
+        rgba[:, :, 3] = 1.0
+        initial = gpu.types.Buffer('FLOAT', [height, width, 4], rgba[::-1].reshape(-1))
+        texture = gpu.types.GPUTexture((width, height), format='RGBA32F', data=initial)
+        uploaded = int(rgba.nbytes)
+        if uploaded <= _PAPER_CACHE_GPU_BYTES:
+            while (self._paper_cache
+                   and (len(self._paper_cache) >= _PAPER_CACHE_ENTRIES
+                        or self._paper_cache_gpu_bytes + uploaded > _PAPER_CACHE_GPU_BYTES)):
+                _old_key, (_old_sheet, _old_texture, old_bytes) = self._paper_cache.popitem(last=False)
+                self._paper_cache_gpu_bytes -= old_bytes
+            self._paper_cache[key] = (sheet, texture, uploaded)
+            self._paper_cache_gpu_bytes += uploaded
+        return texture, uploaded
 
     def _apply_coverage(self, gpu, texture, coverage_texture, transparent):
         if self._coverage_composite is None:
@@ -402,30 +451,48 @@ class GpuStrokePass:
         self._coverage_cache_hit = False
         self._coverage_frame_hits = 0
         self._coverage_frame_misses = 0
+        self._paper_cache_hit = False
         height, width = layers.height, layers.width
         fill_texture = getattr(layers, "gpu_fill_texture", None)
-        if layers.transparent:
-            base = np.zeros((height, width, 4), dtype=np.float32)
-            ox, oy = layers.origin
-            w, h = layers.size
-            if fill_texture is None:
-                film = layers.film_rgba().astype(np.float32)
-                base[oy:oy + h, ox:ox + w] = film
-            else:
-                base[oy:oy + h, ox:ox + w, :3] = layers.sheet[oy:oy + h, ox:ox + w] / 255.0
-                if layers.solid is not None:
-                    base[oy:oy + h, ox:ox + w, 3] = layers.solid
+        paper_upload_bytes = 0
+        base_initialization_upload_bytes = 0
+        resident_paper_copy = not layers.transparent and fill_texture is not None
+        if resident_paper_copy:
+            paper_texture, paper_upload_bytes = self._paper_texture(gpu, layers.sheet)
+            texture = gpu.types.GPUTexture((width, height), format='RGBA32F')
+            if self._paper_copy_shader is None:
+                self._paper_copy_shader = _create_paper_copy_shader(gpu)
+            paper_shader = self._paper_copy_shader
+            paper_shader.bind()
+            paper_shader.uniform_sampler('paper_img', paper_texture)
+            paper_shader.image('target_img', texture)
+            paper_shader.uniform_int('image_size', (width, height))
+            gpu.compute.dispatch(paper_shader, (width + 7) // 8, (height + 7) // 8, 1)
+            paper_initialization_dispatches = 1
         else:
-            rgb = (layers.sheet if fill_texture is not None
-                   else layers.coloured_sheet()).astype(np.float32) / 255.0
-            base = np.concatenate((rgb, np.ones((height, width, 1), dtype=np.float32)), axis=2)
-        initial = gpu.types.Buffer("FLOAT", [height, width, 4], base[::-1].reshape(-1))
-        texture = gpu.types.GPUTexture((width, height), format="RGBA32F", data=initial)
+            if layers.transparent:
+                base = np.zeros((height, width, 4), dtype=np.float32)
+                ox, oy = layers.origin
+                w, h = layers.size
+                if fill_texture is None:
+                    film = layers.film_rgba().astype(np.float32)
+                    base[oy:oy + h, ox:ox + w] = film
+                else:
+                    base[oy:oy + h, ox:ox + w, :3] = layers.sheet[oy:oy + h, ox:ox + w] / 255.0
+                    if layers.solid is not None:
+                        base[oy:oy + h, ox:ox + w, 3] = layers.solid
+            else:
+                rgb = layers.coloured_sheet().astype(np.float32) / 255.0
+                base = np.concatenate((rgb, np.ones((height, width, 1), dtype=np.float32)), axis=2)
+            initial = gpu.types.Buffer("FLOAT", [height, width, 4], base[::-1].reshape(-1))
+            texture = gpu.types.GPUTexture((width, height), format="RGBA32F", data=initial)
+            base_initialization_upload_bytes = int(base.nbytes)
+            paper_initialization_dispatches = 0
         if self._shader is None:
             self._shader = _create_shader(gpu)
         shader = self._shader
-        upload_bytes = int(base.nbytes)
-        dispatches = 0
+        upload_bytes = paper_upload_bytes + base_initialization_upload_bytes
+        dispatches = paper_initialization_dispatches
         if fill_texture is not None:
             if self._fill_composite_shader is None:
                 self._fill_composite_shader = _create_fill_composite_shader(gpu)
@@ -484,6 +551,12 @@ class GpuStrokePass:
         self.last_metrics = {
             "dispatches": dispatches,
             "upload_bytes": upload_bytes,
+            "paper_copy_resident": resident_paper_copy,
+            "paper_cache_hit": self._paper_cache_hit,
+            "paper_cache_entries": len(self._paper_cache),
+            "paper_cache_gpu_bytes": self._paper_cache_gpu_bytes,
+            "paper_texture_upload_bytes": paper_upload_bytes,
+            "base_initialization_upload_bytes": base_initialization_upload_bytes,
             "readback_bytes": 0,
             "total_ms": (time.perf_counter() - started) * 1000.0,
             "gpu_resident": True,

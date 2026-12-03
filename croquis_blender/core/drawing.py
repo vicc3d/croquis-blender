@@ -53,6 +53,9 @@ class RenderProviders:
     construction_strokes: Callable[..., object] | None = None
     simplify: Callable[..., object] | None = None
     ground_caster_hull: Callable[..., object] | None = None
+    face_tables: Callable[..., object] | None = None
+    fill_fade: Callable[..., object] | None = None
+    construction_for_view: Callable[..., object] | None = None
 
 
 class View:
@@ -60,7 +63,7 @@ class View:
     (``scale`` = buffer pixels per drawing pixel)."""
 
     def __init__(self, viewport, width: int, height: int, depth_provider=None,
-                 visibility_provider=None) -> None:
+                 visibility_provider=None, depth_readback=None, index_readback=None) -> None:
         cam = viewport.camera
         self.width, self.height = width, height
         self.scale = min(1.0, MAX_BUFFER_WIDTH / max(1, width))
@@ -77,6 +80,7 @@ class View:
             self.tris = np.asarray(self.geom[0], dtype=np.float64).reshape(-1, 3, 3)
             self.colour = self.tone = None
         self.M = vis.clip_matrix(cam)
+        self._index_readback = index_readback
         if depth_provider is None:
             self.zbuf, self.index = vis.depth_buffer(
                 self.tris, self.M, self.bw, self.bh, bool(cam.perspective))
@@ -84,12 +88,32 @@ class View:
         else:
             self.zbuf, self.index, self.depth_metrics = depth_provider(
                 self.tris, self.M, self.bw, self.bh, bool(cam.perspective))
+
+        def load_depth():
+            self.zbuf = depth_readback(self.index, self.depth_metrics)
+            return self.zbuf
+
         segs, outline = vis.visible_lines(self.geom, cam, self.bw, self.bh,
                                           zbuf=self.zbuf,
-                                          sample_visibility=visibility_provider)
+                                          sample_visibility=visibility_provider,
+                                          depth_readback=(load_depth if depth_readback else None))
         segs, outline = vis.merge_collinear(segs, outline, tol=1.5)
         self.segs = segs / self.scale
         self.outline = outline
+
+    @property
+    def index(self):
+        if self._index is None and self._index_readback is not None:
+            self._index = self._index_readback(self.depth_metrics)
+        return self._index
+
+    @index.setter
+    def index(self, index):
+        self._index = index
+
+    def release_index_readback(self):
+        """End this view's access to the renderer's active ID attachment."""
+        self._index_readback = None
 
     def __len__(self) -> int:
         return len(self.segs)
@@ -117,7 +141,7 @@ def _resize(rgb: np.ndarray, width: int, height: int) -> np.ndarray:
 def shade_maps(view: View, style: mk.MarkerStyle, shadow_depth_provider=None,
                shadow_sample_provider=None, face_values_provider=None,
                ground_caster_hull_provider=None,
-               long_axis_angles_provider=None) -> dict:
+               long_axis_angles_provider=None, face_tables_provider=None) -> dict:
     """What the light does to the view, at the buffer's size: ``values``
     (0 lit, 1 turned, 2 away, 3 cast shadow, -1 nothing; the shadows on
     the ground under the model too), ``plane`` ids (the ground's is the
@@ -125,9 +149,13 @@ def shade_maps(view: View, style: mk.MarkerStyle, shadow_depth_provider=None,
     natural hand, or zeros), ``colour`` (a marker per pixel, or None) and
     ``tone`` (the material's lightness per pixel, or None)."""
     light = mk.light_direction(view.camera, view.scene, style.light)
-    face_values = face_values_provider or mk.face_values
-    values, plane, normals, plane_of = face_values(view.index, view.tris,
-                                                  view.camera, light)
+    if face_tables_provider is not None:
+        normals, plane_of = face_tables_provider(view.tris, view.camera, light)
+        values = plane = None
+    else:
+        face_values = face_values_provider or mk.face_values
+        values, plane, normals, plane_of = face_values(view.index, view.tris,
+                                                      view.camera, light)
     resident_face_maps_deferred = values is None
     if resident_face_maps_deferred and style.hatching:
         raise ValueError("resident face maps cannot defer CPU maps for hatching")
@@ -379,11 +407,17 @@ def render_steps(viewport, style: st.LineStyle, width: int, view: View | None = 
     ox, oy = (pw - width) // 2, (ph - height) // 2
     sheet = (providers.paper or pp.make)(paper_kind, pw, ph, image=paper_image)
     yield 'paper'
-    subject = (providers.subject_mask or cp.subject_mask)(view.index, view.tris) \
-        if (comp.unfinished or comp.ground) else None
+    scale = view.bh / st.REFERENCE_HEIGHT
+    resident_fade = None
+    if (comp.unfinished and marker is not None and marker.enabled and not marker.hatching
+            and len(view.tris) and providers.fill is not None and providers.fill_fade is not None):
+        resident_fade = providers.fill_fade(view, scale)
+    subject_mask = providers.subject_mask or cp.subject_mask
+    make_fade = providers.fade or cp.fade_map
+    cpu_fade = comp.unfinished and resident_fade is None
+    subject = subject_mask(view.index, view.tris) if cpu_fade or comp.ground else None
     yield 'subject'
-    fade = ((providers.fade or cp.fade_map)(subject, view.bh / st.REFERENCE_HEIGHT)
-            if comp.unfinished else None)
+    fade = make_fade(subject, scale) if cpu_fade else None
     yield 'fade'
     maps = fill = fill_texture = None
     if marker is not None and (marker.enabled or marker.hatching) and len(view.tris):
@@ -391,14 +425,22 @@ def render_steps(viewport, style: st.LineStyle, width: int, view: View | None = 
                           shadow_sample_provider=providers.shadow_sample,
                           ground_caster_hull_provider=providers.ground_caster_hull,
                           face_values_provider=providers.face_values,
-                          long_axis_angles_provider=providers.long_axis_angles)
+                          long_axis_angles_provider=providers.long_axis_angles,
+                          face_tables_provider=providers.face_tables)
         yield 'shading'
         if marker.enabled:
             if providers.fill is None:
                 fill = fill_layer(view, marker, maps, fade)
             else:
-                fill_texture = providers.fill(view, marker, maps, fade)
+                if resident_fade is None:
+                    fill_texture = providers.fill(view, marker, maps, fade)
+                else:
+                    fill_texture = providers.fill(view, marker, maps, fade, resident_fade=resident_fade)
                 if fill_texture is None:
+                    if resident_fade is not None:
+                        if subject is None:
+                            subject = subject_mask(view.index, view.tris)
+                        fade = make_fade(subject, scale)
                     fill = fill_layer(view, marker, maps, fade)
         yield 'fill'
     # Fine detail where lines crowd, as a hand would: fewer, lighter.
@@ -407,8 +449,11 @@ def render_steps(viewport, style: st.LineStyle, width: int, view: View | None = 
     strokes = []
     lines = style.width > 0
     if comp.construction and lines:
-        strokes += (providers.construction_strokes or cp.construction_strokes)(view.segs, height, width, style.hand,
-                                           index=view.index, to_buffer=view.scale)
+        if providers.construction_for_view is not None:
+            strokes += providers.construction_for_view(view, height, width, style.hand)
+        else:
+            strokes += (providers.construction_strokes or cp.construction_strokes)(
+                view.segs, height, width, style.hand, index=view.index, to_buffer=view.scale)
     yield 'construction'
     if comp.ground:
         strokes += cp.ground_strokes(view, height, style.hand)

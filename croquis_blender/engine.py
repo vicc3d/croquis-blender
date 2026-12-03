@@ -1,6 +1,7 @@
 """Croquis render engine with explicit CPU and hybrid processing modes."""
 from __future__ import annotations
 
+import os
 import time
 import weakref
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ class _Resources:
     def __init__(self, renderer, geometry):
         self.renderer, self.geometry = renderer, geometry
         self.presenter = ViewportPresenter()
+        self.nextgen = None
         self.job = None
         self.redraw_timer = None
         self.closed = False
@@ -72,6 +74,9 @@ class _Resources:
         if self.renderer is not None:
             self.renderer.close()
             self.renderer = None
+        if self.nextgen is not None:
+            self.nextgen.close()
+            self.nextgen = None
         self.presenter.close()
         self.geometry.clear()
 
@@ -83,6 +88,16 @@ class _Resources:
 def _close_sessions(*_args):
     for resources in list(_resources):
         resources.close()
+
+
+def _use_nextgen_viewport(scene) -> bool:
+    override = os.environ.get("CROQUIS_NEXTGEN_ENGINE", "").strip().lower()
+    if override in {"1", "true", "yes", "on", "nextgen"}:
+        return True
+    if override in {"0", "false", "no", "off", "legacy"}:
+        return False
+    croquis = getattr(scene, "croquis", None)
+    return getattr(croquis, "renderer_backend", "legacy") == "nextgen"
 
 
 def _srgb_to_linear(rgb):
@@ -283,6 +298,86 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
     def view_update(self, context, depsgraph):
         self._view_dirty = True
         self._generation += 1
+        nextgen = getattr(self._resources, "nextgen", None)
+        if nextgen is not None:
+            nextgen.mark_depsgraph_dirty(depsgraph)
+
+    def _draw_nextgen_view(self, context, depsgraph, region, rv3d, scene, view_draw_started):
+        if self._job is not None:
+            self._job.close()
+            self._job = None
+            self._resources.job = None
+            self._job_key = None
+            self._job_generation = None
+
+        camera_frame_mode = (rv3d.view_perspective == "CAMERA" and scene.camera is not None)
+        image_rect = None
+        if camera_frame_mode:
+            camera_obj = scene.camera.evaluated_get(depsgraph)
+            camera = sv.camera_from_object(camera_obj, depsgraph, scene)
+            image_rect = self._camera_frame_rect(rv3d, camera_obj, scene)
+            if image_rect is None:
+                self._record_view_callback_time(view_draw_started)
+                return
+            cam_aspect = max(float(camera.aspect), 1e-6)
+            render_w = max(1, int(region.width))
+            render_h = max(1, int(round(render_w / cam_aspect)))
+            max_h = max(int(region.height) * 2, 1080)
+            if render_h > max_h:
+                render_h = max(1, int(region.height))
+                render_w = max(1, int(round(render_h * cam_aspect)))
+        else:
+            camera = sv.camera_from_view(region, rv3d)
+            render_w = max(1, int(region.width))
+            render_h = max(1, int(region.height))
+
+        settings = self._settings(scene)
+        try:
+            if self._resources.nextgen is None:
+                from .renderer.pipelines import NextGenViewportSession
+
+                self._resources.nextgen = NextGenViewportSession()
+            tex_handle, metrics = self._resources.nextgen.draw_view(
+                depsgraph,
+                scene,
+                camera=camera,
+                width=render_w,
+                height=render_h,
+                settings=settings,
+                transparent=bool(scene.render.film_transparent),
+                image_aspect=camera.aspect,
+                viewport_aspect=region.width / max(1, region.height),
+                image_rect=image_rect,
+            )
+        except Exception as exc:
+            message = f"Croquis next-gen viewport failed: {exc}"
+            if message != self._mode_error:
+                self.report({"ERROR"}, message)
+                self._mode_error = message
+            self._view_metrics = {"stage": "error", "backend": "nextgen_gpu", "error": str(exc)}
+            self._view_texture = None
+            self._record_view_callback_time(view_draw_started)
+            return
+
+        self._mode_error = None
+        self._view_texture = tex_handle
+        self._view_aspect = camera.aspect
+        self._view_key = (
+            self._camera_key(camera),
+            render_w,
+            render_h,
+            scene.frame_current,
+            scene.render.film_transparent,
+            scene.croquis.source,
+            tuple(sorted(settings.items())),
+            "nextgen",
+            camera_frame_mode,
+        )
+        self._view_dirty = False
+        if metrics.get("rendered_new_frame"):
+            self._frame_count += 1
+        self._view_metrics = metrics
+        self._record_view_callback_time(view_draw_started)
 
     def view_draw(self, context, depsgraph):
         region, area = context.region, context.area
@@ -292,6 +387,16 @@ class CROQUIS_GPU(bpy.types.RenderEngine):
             return
         view_draw_started = time.perf_counter()
         scene = context.scene
+        rv3d = context.space_data.region_3d
+        if _use_nextgen_viewport(scene):
+            self._draw_nextgen_view(context, depsgraph, region, rv3d, scene, view_draw_started)
+            return
+        if self._resources.nextgen is not None:
+            self._resources.nextgen.close()
+            self._resources.nextgen = None
+            self._view_texture = None
+            self._view_key = None
+            self._view_dirty = True
         try:
             renderer = self._ensure_renderer(scene.croquis.processing_mode)
         except Exception as exc:

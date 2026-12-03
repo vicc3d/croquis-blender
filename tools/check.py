@@ -40,7 +40,11 @@ SCRIPTS = {
             ROOT / "tests" / "gpu_watercolour_smoke.py", ROOT / "tests" / "gpu_raster_smoke.py",
             ROOT / "tests" / "engine_f12_smoke.py", ROOT / 'tests' / 'gpu_presentation_smoke.py',
             ROOT / 'tests' / 'gpu_cache_smoke.py',
-            ROOT / 'tests' / 'gpu_color_management_smoke.py'],
+            ROOT / 'tests' / 'gpu_color_management_smoke.py',
+            ROOT / 'tests' / 'nextgen_api_probe.py',
+            ROOT / 'tests' / 'nextgen_phase2_smoke.py',
+            ROOT / 'tests' / 'nextgen_phase3_smoke.py',
+            ROOT / 'tests' / 'nextgen_phase4_smoke.py'],
     "visual": [ROOT / "tests" / "check_draw.py"],
     "performance": [ROOT / "tests" / "performance_acceptance.py",
                     ROOT / "tests" / "performance_edit_matrix.py"],
@@ -48,7 +52,8 @@ SCRIPTS = {
                   ROOT / 'tests' / 'viewport_publication.py',
                   ROOT / 'tests' / 'viewport_lifecycle_smoke.py',
                   ROOT / 'tests' / 'render_settings_smoke.py',
-                  ROOT / 'tests' / 'viewport_walk_benchmark.py'],
+                  ROOT / 'tests' / 'viewport_walk_benchmark.py',
+                  ROOT / 'tests' / 'nextgen_viewport_smoke.py'],
     "package": [ROOT / "tests" / "package_smoke.py"],
     "project": [ROOT / 'tests' / 'perf_saved_scene.py',
                 ROOT / 'tests' / 'perf_saved_scene_cpu.py',
@@ -75,7 +80,8 @@ def validation_fingerprint() -> dict:
     """Freeze the gates and their inputs as well as the implementation."""
     paths = [p for directory in ('tests', 'tools', 'requirements', '.github/workflows')
              for p in (ROOT/directory).rglob('*') if p.is_file()
-             and '__pycache__' not in p.parts and p.suffix != '.pyc']
+             and '__pycache__' not in p.parts and '.pytest_cache' not in p.parts
+             and p.suffix != '.pyc']
     digest = hashlib.sha256()
     for path in sorted(paths, key=lambda p: p.relative_to(ROOT).as_posix()):
         name = path.relative_to(ROOT).as_posix()
@@ -258,7 +264,8 @@ def run_blender(blender: Path, script: Path, out: Path, profile: Path,
         cmd += ["--gpu-backend", backend]
     windowed = script.name in {'viewport_smoke.py', 'cpu_viewport_smoke.py',
                                'viewport_publication.py', 'render_settings_smoke.py',
-                               'viewport_lifecycle_smoke.py', 'viewport_walk_benchmark.py'}
+                               'viewport_lifecycle_smoke.py', 'viewport_walk_benchmark.py',
+                               'nextgen_viewport_smoke.py'}
     cmd += ([] if windowed else ['--background'])
     cmd += ["--factory-startup", "--python-exit-code", "1"]
     if blend is not None:
@@ -335,6 +342,11 @@ def run_blender(blender: Path, script: Path, out: Path, profile: Path,
         'package_smoke.py': 'package-smoke.json',
         'performance_acceptance.py': 'performance-acceptance.json',
         'performance_edit_matrix.py': 'performance-edit-matrix.json',
+        'nextgen_api_probe.py': 'nextgen-api-probe.json',
+        'nextgen_phase2_smoke.py': 'nextgen-phase2-smoke.json',
+        'nextgen_phase3_smoke.py': 'nextgen-phase3-smoke.json',
+        'nextgen_phase4_smoke.py': 'nextgen-phase4-smoke.json',
+        'nextgen_viewport_smoke.py': 'nextgen-viewport-smoke.json',
     }
     required_report = required_reports.get(script.name)
     if required_report and required_report not in payloads:
@@ -354,6 +366,10 @@ def run_python_core(python_exe: Path, out: Path, timeout: int) -> dict:
         ROOT / "tests" / "test_visibility_depth_buffer.py",
         ROOT / "tests" / "test_raster_composite.py",
         ROOT / "tests" / "test_ground_shadow_batch.py",
+        ROOT / "tests" / "test_nextgen_core.py",
+        ROOT / "tests" / "test_nextgen_phase2.py",
+        ROOT / "tests" / "test_nextgen_phase3.py",
+        ROOT / "tests" / "test_nextgen_phase4.py",
     ]
     cmd = [str(python_exe), "-m", "pytest", "-q",
            *(str(path) for path in core_tests),

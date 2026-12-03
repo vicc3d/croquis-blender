@@ -32,6 +32,13 @@ _PROCESSING_MODE_VALUES = {mode: index for index, (mode, _name, _description)
                            in enumerate(PROCESSING_MODES)}
 _PROCESSING_MODE_IDS = {value for value in _PROCESSING_MODE_VALUES.values()}
 
+RENDERER_BACKEND_LEGACY = "legacy"
+RENDERER_BACKEND_NEXTGEN = "nextgen"
+RENDERER_BACKENDS = [
+    (RENDERER_BACKEND_LEGACY, "Legacy", "Use the established hybrid/CPU Croquis viewport pipeline"),
+    (RENDERER_BACKEND_NEXTGEN, "Next-Gen GPU", "Use the real-time RenderGraph Phase 4 GPU viewport pipeline"),
+]
+
 _applying = False
 
 
@@ -173,6 +180,12 @@ class CroquisSettings(bpy.types.PropertyGroup):
     processing_mode: EnumProperty(name="Processing", items=PROCESSING_MODES,
                                   get=_get_processing_mode,
                                   set=_set_processing_mode)
+    renderer_backend: EnumProperty(
+        name="Viewport Engine",
+        items=RENDERER_BACKENDS,
+        default=RENDERER_BACKEND_LEGACY,
+        description="Select the Croquis interactive viewport rendering architecture",
+    )
     preset: EnumProperty(name="Style", items=styles.enum_items,
                          default=styles.BUILT_IN.index(ps.DEFAULTS["preset"]),
                          update=_on_style)

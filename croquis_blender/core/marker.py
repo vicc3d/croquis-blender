@@ -283,6 +283,21 @@ def _shift(a: np.ndarray, dx: int, dy: int, fill) -> np.ndarray:
     return out
 
 
+def noise_grid(shape, cell: float, seed: int):
+    """Seeded grid and one-dimensional interpolation data for smooth noise."""
+    h, w = shape
+    gh, gw = int(h / cell) + 3, int(w / cell) + 3
+    grid = np.random.default_rng(seed).random((gh, gw))
+
+    def axis(size, grid_size):
+        locations = np.linspace(0, grid_size - 2.001, size)
+        lower = locations.astype(int)
+        fraction = locations - lower
+        return lower, fraction * fraction * (3 - 2 * fraction)
+
+    return grid, axis(h, gh), axis(w, gw)
+
+
 def _noise(shape, cell: float, seed: int) -> np.ndarray:
     """Smooth noise in 0..1 with features about ``cell`` pixels wide."""
     global _NOISE_CACHE_BYTES
@@ -295,15 +310,8 @@ def _noise(shape, cell: float, seed: int) -> np.ndarray:
         if cached is not None:
             _NOISE_CACHE.move_to_end(key)
             return cached
-    h, w = shape
-    rng = np.random.default_rng(seed)
-    gh, gw = int(h / cell) + 3, int(w / cell) + 3
-    g = rng.random((gh, gw))
-    ys = np.linspace(0, gh - 2.001, h)
-    xs = np.linspace(0, gw - 2.001, w)
-    y0, x0 = ys.astype(int), xs.astype(int)
-    fy, fx = (ys - y0)[:, None], (xs - x0)[None, :]
-    fy, fx = fy * fy * (3 - 2 * fy), fx * fx * (3 - 2 * fx)
+    g, (y0, fy), (x0, fx) = noise_grid(shape, cell, seed)
+    fy, fx = fy[:, None], fx[None, :]
     a = g[y0][:, x0]
     b = g[y0][:, x0 + 1]
     c = g[y0 + 1][:, x0]

@@ -65,22 +65,33 @@ objetos linked comprova uma malha local compartilhada, offsets equivalentes e
 transformação sem recaptura; o smoke de GPU também cobre uma face removida por
 cutout, escala negativa e não uniforme.
 
-O caminho local só é escolhido quando a captura inteira contém instâncias de
-malha direta suportadas e os recursos cabem no orçamento GPU de 512 MiB por
-projetor. Curvas, instâncias de coleção/Geometry Nodes, assets ausentes e
-conjuntos acima do orçamento usam o caminho world-space existente. As técnicas
-CPU compartilhadas ainda consomem triângulos world-space; portanto, a captura e
-a preparação CPU continuam podendo dominar. Também permanecem leituras
-integrais de mapas e segmentos. A implementação é híbrida; a lista de passes e
-bytes transferidos acompanha cada medição.
+O caminho local aceita malhas diretas, instâncias de coleção e instâncias de
+Geometry Nodes. Uma curva pode ocupar um asset world-space próprio na mesma
+captura. Os recursos locais têm orçamento de 512 MiB por projetor. Captura e
+preparação CPU ainda consomem os triângulos em world-space.
 
-Para marcador sem sombras ou hachuras, e sem resolução de ID pela referência,
-`GpuFaceMapPass` converte a textura de profundidade/ID e tabelas por face em
-mapas GPU de valor, plano, cor e tone. `GpuPaintPass` lê essa textura sem enviar
-os mapas por pixel de resolução completa de volta à GPU. Tabelas por face ainda
-são preparadas na CPU, e `drawing.shade_maps()` ainda materializa mapas para
-consumidores legados; esse recorte não demonstra zero readback global nem
-acelera estilos com sombras, hachuras ou superfícies ambíguas.
+Na câmera híbrida com raster nativo, a textura `R32F` alimenta a visibilidade
+por aresta e a classificação de contornos na GPU. O passe de contorno recebe
+as coordenadas dos dois lados de cada segmento e devolve uma flag por segmento.
+Se um desses passes falhar, o caminho legado lê a profundidade sob demanda.
+`depth_readback_bytes` mede essa transferência e `outline_classification` mede
+os descritores e flags. A CPU recorta e une segmentos, e gera os traços. O
+attachment `R32UI` fica residente até um consumidor CPU solicitar os IDs.
+`camera_id_readback_bytes` soma as leituras por quadro e o cache da vista
+reutiliza a cópia CPU quando ela já existe.
+
+Para marcador, contraste e aquarela sem hachuras, `GpuFaceMapPass` combina IDs,
+tabelas por face e flags de sombra em mapas GPU de valor, plano, cor e tom.
+`GpuPaintPass` lê a textura resultante. Tabelas por face ainda são preparadas
+na CPU, e as hachuras ainda consomem mapas de pixels preparados na CPU.
+
+No preenchimento inacabado sem hachuras, `GpuFadePass` reduz os IDs residentes
+a contagens e limites por classe de superfície. A seleção do chão usa essa
+tabela compacta, com o mesmo critério de altura e cobertura da referência. A
+GPU interpola a grade de ruído com a semente existente e escreve o desvanecimento
+em `R32F`. A pintura amostra essa textura. Hachuras e falhas do passe GPU usam a
+máscara CPU. O diagnóstico `fade` registra o limite do assunto, a reutilização
+da vista e os bytes de upload e readback.
 `gpu_face_maps_smoke` compara os quatro canais e o fill, além de verificar os
 fallbacks de sombras e do modo contraste. Os quatro buffers de tabela são
 reutilizados por capacidade e a textura por resolução; `close()` libera os
@@ -91,11 +102,10 @@ se repetem, não reenvia bytes. Uma alteração localizada atualiza só os slots
 que mudaram. `face_table_upload_bytes` contabiliza o envio de capacidade real,
 incluindo padding, e `face_table_updates` conta as tabelas atualizadas.
 
-`gpu_material_ties_smoke` compara IDs GPU com a referência em cinco fixtures
-de superfícies coincidentes, quase coincidentes, origem distante, escala
-pequena e planos separados. Isso exercita o classificador atual; os materiais
-ambíguos ainda acionam `cpu_reference_material_ids`, portanto P3 não está
-portado para GPU.
+`gpu_material_ties_smoke` compara o raster GPU de IDs com a referência CPU
+para empates, perspectiva, recorte no plano próximo, oclusão e tamanhos de
+triângulo distintos. O teste do renderer verifica o uso do raster GPU sem
+chamar a referência CPU e a retenção dos IDs ao editar o estilo.
 
 Na viewport, há no máximo um render completo em andamento. Mudanças novas não
 cancelam o job a cada evento. O callback avança estágios curtos dentro de um
@@ -107,14 +117,16 @@ entre esses dois domínios. `frame_age_ms` mede do início do job à publicaçã
 `stale_frame_policy` identifica essa política. Esta mudança ainda requer smoke
 na viewport, incluindo movimento contínuo, para comprovar progresso e latência.
 
-Superfícies quase coincidentes com materiais diferentes usam a identificação
-de superfície da referência CPU, uma vez por geometria/câmera. Isso conserva
-a ordem e a precisão do código original, que o depth float de hardware não
-reproduz em todos os arquivos importados. A resolução é reaproveitada nas
-edições de estilo. `triangle_id` e `material_surface_resolution` identificam
-esse passe; `cpu_reference_material_ids` informa sua presença. O campo
-`cpu_image_fallback=false` significa que a imagem completa não foi substituída
-por um render CPU; não significa ausência de passes CPU.
+Quando há ambiguidade de material, a CPU projeta e recorta as faces em FP64 e
+as agrupa por tiles de 8×8. A GPU aplica por pixel as regras de cobertura,
+profundidade e desempate da referência. A textura `R32UI` resultante alimenta
+os mapas de face e as sombras. Quando um consumidor legado solicita IDs após
+resolver uma ambiguidade na GPU, lê a textura resolvida uma vez. A visibilidade
+continua usando a profundidade do primeiro raster. O caminho
+híbrido usa a referência CPU quando excede o orçamento de faces ou referências
+por tile, ou quando o passe GPU falha. `material_id_repair` registra os bytes,
+a estratégia e o motivo de fallback. `cpu_reference_material_ids` indica se
+essa vista usou o raster CPU de IDs.
 
 A rasterização de traços agrupa polígonos em tiles, conserva a ordem e a
 cobertura even-odd de quatro sublinhas, e reutiliza a cobertura quando só o

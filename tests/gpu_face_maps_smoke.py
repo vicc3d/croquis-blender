@@ -16,6 +16,7 @@ out.mkdir(parents=True, exist_ok=True)
 report = {"status": "failed", "suite": "gpu_face_maps",
           "scope": "native_depth_id_to_resident_face_maps_and_marker_fill"}
 depth_pass = face_pass = paint_pass = None
+fade_pass = fade_image = None
 resident = fill = framebuffer = None
 reuse_framebuffer = None
 actual_maps = actual_fill = expected_fill = index = zbuf = None
@@ -40,19 +41,21 @@ try:
     if requested and backend != requested:
         raise RuntimeError(f"GPU backend mismatch: requested {requested}, got {backend}")
 
-    from croquis_blender.core import drawing, marker, palette, visibility
+    from croquis_blender.core import compose, drawing, marker, palette, visibility
     from croquis_blender import scene_view as scene_view_module
     from croquis_blender.core import presets
     from croquis_blender.rendering import RenderRequest
     from croquis_blender.rendering.gpu.depth import GpuDepthPass
     from croquis_blender.rendering.gpu.face_maps import GpuFaceMapPass
     from croquis_blender.rendering.gpu.face_moments import GpuFaceMomentsPass
+    from croquis_blender.rendering.gpu.fade import GpuFadePass
     from croquis_blender.rendering.gpu.paint import GpuPaintPass
     from croquis_blender.rendering.gpu.renderer import GpuRenderer
+    from croquis_blender.rendering.gpu.strokes import GpuStrokePass
 
-    def assert_gpu_fill_matches_cpu(layers, renderer, cpu_view, style, label):
+    def assert_gpu_fill_matches_cpu(layers, renderer, cpu_view, style, label, fade=None):
         cpu_maps = drawing.shade_maps(cpu_view, style)
-        expected = drawing.fill_layer(cpu_view, style, maps=cpu_maps)
+        expected = drawing.fill_layer(cpu_view, style, maps=cpu_maps, fade=fade)
         actual = renderer.paint_pass.readback(layers.gpu_fill_texture)[:, :, :3]
         error = np.abs(actual - expected)
         maximum = float(error.max(initial=0.0))
@@ -155,6 +158,19 @@ try:
 
     expected_values, expected_planes, normals, plane_of = marker.face_values(
         index, tris, Camera(), light)
+    fade_pass = GpuFadePass()
+    fade_image = fade_pass.render(depth_pass.id_texture, tris, normals, height / 1000.0)
+    if fade_image is None:
+        raise AssertionError(f"resident fade failed: {fade_pass.last_metrics}")
+    subject = compose.subject_mask(index, tris, normals=normals)
+    if fade_pass.last_metrics["subject_box"] != compose.subject_box(subject):
+        raise AssertionError("GPU subject reduction changed the reference bounding box")
+    gpu_fade = np.frombuffer(fade_image.read(), dtype=np.float32).reshape(height, width)
+    cpu_fade = compose.fade_map(subject, height / 1000.0).astype(np.float32)
+    np.testing.assert_allclose(gpu_fade, cpu_fade, atol=1e-7, rtol=0)
+    report["subject_and_fade"] = {
+        **fade_pass.last_metrics, "fade_max_error": float(np.abs(gpu_fade - cpu_fade).max()),
+    }
     base_angles = np.linspace(-0.5, 0.7, max(1, len(plane_of)))
     expected_long_angles = marker.long_axis_angles(expected_planes, base_angles)
     face_id_long_angles = marker.long_axis_angles_from_face_ids(
@@ -509,21 +525,44 @@ try:
     source = scene_view_module.BlenderView(bpy.context, graph, camera)
     settings = presets.apply_preset(presets.DEFAULTS, "colour_marker")
     settings.update(shadows=False, hatching=False, unfinished=False,
-                    construction=False, ground=False, weight=0)
+                    construction=True, ground=False, weight=0)
     renderer = GpuRenderer()
     shadow_resident_pass = None
     contrast_resident_pass = None
     ambiguous_renderer_metrics = None
     shadow_renderer_metrics = None
     contrast_shadow_renderer_metrics = None
+    construction_fallback_renderer = None
+    construction_fallback_layers = None
+    construction_fallback_metrics = None
+    construction_geometry_opacity_exact = False
+    construction_rgba_exact = False
+    construction_stroke_count = 0
+    paper_lifecycle_pass = None
+    paper_cache_lifecycle = None
     shadow_fill_error = contrast_shadow_fill_error = None
     try:
+        settings["weight"] = 20
         _layers, _passes, integration_metrics = renderer.render(
             source, RenderRequest(width), settings)
         if not integration_metrics.get("resident_face_maps_used"):
             raise AssertionError("GpuRenderer did not select resident face maps for the eligible BlenderView")
         if not integration_metrics.get("cpu_face_maps_deferred"):
             raise AssertionError("GpuRenderer still materialized eligible CPU value/colour/tone maps")
+        if integration_metrics["depth"]["readback_bytes"] != 0:
+            raise AssertionError("resident fill read back camera attachments without a CPU consumer")
+        construction_visibility = integration_metrics.get("construction_visibility", {})
+        if (construction_visibility.get("cpu_fallback") is not False
+                or integration_metrics.get("camera_id_readback_bytes") != 0):
+            raise AssertionError(
+                "construction strokes materialized camera IDs instead of sampling the resident attachment: "
+                f"{construction_visibility}")
+        if (not construction_visibility.get("resident")
+                or construction_visibility.get("rays", 0) <= 0
+                or construction_visibility.get("samples", 0) <= 0):
+            raise AssertionError(
+                f"integrated construction fixture did not exercise resident probe rays: "
+                f"{construction_visibility}")
         integration_angle_metrics = integration_metrics.get("long_axis_reduction", {})
         if (integration_angle_metrics.get("backend") != "gpu_integer_moments"
                 or integration_angle_metrics.get("dispatches") != 1
@@ -535,9 +574,92 @@ try:
         integration_paint = renderer.paint_pass.last_diagnostics
         if integration_paint.get("map_upload_bytes") != 0:
             raise AssertionError("GpuRenderer uploaded per-pixel face maps in the resident path")
+        stroke_first_pass = integration_metrics.get("stroke_rasterization", {})
+        if (not stroke_first_pass.get("paper_copy_resident")
+                or stroke_first_pass.get("base_initialization_upload_bytes") != 0
+                or stroke_first_pass.get("paper_texture_upload_bytes", 0) <= 0):
+            raise AssertionError(
+                f"GPU stroke composition uploaded its full image base: {stroke_first_pass}")
+        first_rgba = renderer.stroke_pass.read(_layers.gpu_texture)
+        _paper_cache_layers, _, paper_cache_metrics = renderer.render(
+            source, RenderRequest(width), settings)
+        cached_rgba = renderer.stroke_pass.read(_paper_cache_layers.gpu_texture)
+        stroke_cached_pass = paper_cache_metrics.get("stroke_rasterization", {})
+        if (not stroke_cached_pass.get("paper_cache_hit")
+                or stroke_cached_pass.get("paper_texture_upload_bytes") != 0
+                or stroke_cached_pass.get("base_initialization_upload_bytes") != 0
+                or not np.array_equal(first_rgba, cached_rgba)):
+            raise AssertionError(
+                "cached GPU paper changed the image or required an image-base upload: "
+                f"{stroke_cached_pass}")
 
-        # The hybrid renderer must also route the exact CPU-resolved IDs back
-        # into R32UI before using resident maps for overlapping materials.
+        construction_fallback_renderer = GpuRenderer()
+        construction_fallback_renderer.visibility_pass.first_occupied_samples = (
+            lambda *_args: None)
+        construction_fallback_layers, _, construction_fallback_metrics = (
+            construction_fallback_renderer.render(
+                source, RenderRequest(width), settings))
+        fallback_construction_visibility = construction_fallback_metrics.get(
+            "construction_visibility", {})
+        resident_construction_strokes = next(iter(renderer._construction_cache.values()), None)
+        fallback_construction_strokes = next(
+            iter(construction_fallback_renderer._construction_cache.values()), None)
+        construction_stroke_count = (len(resident_construction_strokes)
+                                     if resident_construction_strokes is not None else 0)
+
+        def exact_strokes(left, right):
+            return (left is not None and right is not None and len(left) == len(right)
+                    and all(a.opacity == b.opacity
+                            and np.array_equal(a.outline, b.outline)
+                            for a, b in zip(left, right)))
+
+        construction_geometry_opacity_exact = exact_strokes(
+            resident_construction_strokes, fallback_construction_strokes)
+        fallback_rgba = construction_fallback_renderer.stroke_pass.read(
+            construction_fallback_layers.gpu_texture)
+        construction_rgba_exact = np.array_equal(first_rgba, fallback_rgba)
+        if (construction_stroke_count <= 0
+                or not construction_geometry_opacity_exact or not construction_rgba_exact
+                or not fallback_construction_visibility.get("cpu_fallback")
+                or construction_fallback_metrics.get("camera_id_readback_bytes", 0) <= 0):
+            raise AssertionError(
+                "resident construction differs from the CPU fallback or the fallback "
+                "did not read camera IDs: "
+                f"resident={construction_visibility}, fallback={fallback_construction_visibility}, "
+                f"camera_id_readback_bytes="
+                f"{construction_fallback_metrics.get('camera_id_readback_bytes')}, "
+                f"geometry_opacity_exact={construction_geometry_opacity_exact}, "
+                f"rgba_exact={construction_rgba_exact}, "
+                f"construction_stroke_count={construction_stroke_count}")
+
+        paper_lifecycle_pass = GpuStrokePass()
+        max_paper_entries = 0
+        max_paper_gpu_bytes = 0
+        for cycle in range(30):
+            sheet = np.full((24 + cycle, 32 + cycle, 3), cycle, dtype=np.uint8)
+            paper_texture, _paper_upload_bytes = paper_lifecycle_pass._paper_texture(gpu, sheet)
+            max_paper_entries = max(max_paper_entries, len(paper_lifecycle_pass._paper_cache))
+            max_paper_gpu_bytes = max(max_paper_gpu_bytes,
+                                      paper_lifecycle_pass._paper_cache_gpu_bytes)
+            if (len(paper_lifecycle_pass._paper_cache) > 2
+                    or paper_lifecycle_pass._paper_cache_gpu_bytes > 64 * 1024 * 1024):
+                raise AssertionError("resized GPU paper cache exceeded its entry or byte limit")
+            paper_texture = sheet = None
+        paper_lifecycle_pass.close()
+        paper_cache_lifecycle = {
+            "resize_cycles": 30,
+            "max_entries": max_paper_entries,
+            "max_gpu_bytes": max_paper_gpu_bytes,
+            "cache_entries_after_close": len(paper_lifecycle_pass._paper_cache),
+            "gpu_bytes_after_close": paper_lifecycle_pass._paper_cache_gpu_bytes,
+        }
+        if (paper_cache_lifecycle["cache_entries_after_close"] != 0
+                or paper_cache_lifecycle["gpu_bytes_after_close"] != 0):
+            raise AssertionError("GPU paper textures remained cached after close")
+        paper_lifecycle_pass = None
+        settings["weight"] = 0
+
+        # Resolve overlapping materials directly into the resident ID map.
         for obj in list(scene.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
         tie_vertices = [(-0.8, 0.0, -0.7), (0.8, 0.0, -0.7), (0.0, 0.0, 0.7)]
@@ -575,37 +697,93 @@ try:
             tie_source, RenderRequest(width), settings)
         integrated_id_repair = ambiguous_renderer_metrics.get(
             "material_id_repair", {})
+        if (ambiguous_renderer_metrics["depth"]["readback_bytes"] != 0
+                or integrated_id_repair.get("readback_bytes") != 0):
+            raise AssertionError("resident fill read back native or resolved camera IDs")
         if (not ambiguous_renderer_metrics.get("resident_face_maps_used")
                 or not ambiguous_renderer_metrics.get("cpu_face_maps_deferred")
-                or integrated_id_repair.get("strategy") != "sparse_candidate_pixels"
+                or integrated_id_repair.get("strategy") != "gpu_exact_tiles"
                 or integrated_id_repair.get("candidate_face_count", 0) <= 0
-                or integrated_id_repair.get("changed_pixels", 0) <= 0
-                or integrated_id_repair.get("upload_bytes", 0)
-                    >= integrated_id_repair.get("full_upload_bytes", 0)
-                or tie_passes.get("triangle_id")
-                    != "cpu_reference_cached_by_view_uploaded_to_r32ui"):
+                or integrated_id_repair.get("reference_face_count") != 0
+                or ambiguous_renderer_metrics["cpu_reference_material_ids"]
+                or tie_passes.get("triangle_id") != "gpu_fp64_tiles_r32ui"):
             raise AssertionError(
-                "ambiguous material IDs did not use sparse candidate repair before "
+                "ambiguous material IDs did not use the exact GPU raster before "
                 f"resident-map use: {integrated_id_repair}")
 
-        # Re-run the actual renderer with an intentionally incomplete candidate
-        # mask. The renderer must route the missed mismatch through the full
-        # reference upload and report why it fell back.
+        # The unfinished fill uses resident IDs, even on an ambiguous view.
+        settings["unfinished"] = True
+        _resident_fade_layers, _, fade_metrics = renderer.render(tie_source, RenderRequest(width), settings)
+        _resident_fade_layers = None
+        if (not fade_metrics["fade"].get("resident") or fade_metrics["fade"]["pixel_upload_bytes"]
+                or fade_metrics["camera_id_readback_bytes"]):
+            raise AssertionError(f"unfinished fill materialized camera IDs or fade: {fade_metrics['fade']}")
+        resident_fade_pixels = renderer.paint_pass.readback()
+        _resident_fade_layers, _, cached_fade_metrics = renderer.render(tie_source, RenderRequest(width), settings)
+        _resident_fade_layers = None
+        if (not cached_fade_metrics["fade"].get("cache_hit")
+                or cached_fade_metrics["fade"]["readback_bytes"] != 0):
+            raise AssertionError("unchanged subject and fade were reduced again")
+        settings["unfinished"] = False
+
+        # Opaque mask on a transparent sheet still needs IDs on the CPU.
+        settings["opacity"] = 50
+        for expected_bytes in (width * height * 4, 0):
+            _subject_layers, _, subject_metrics = renderer.render(
+                tie_source, RenderRequest(width, transparent=True), settings)
+            _subject_layers = None
+            if (not subject_metrics["view_cache_hit"]
+                    or subject_metrics["camera_id_readback_bytes"] != expected_bytes
+                    or subject_metrics["depth"]["native_id_readback_bytes"] != 0
+                    or subject_metrics["material_id_repair"]["readback_bytes"] != expected_bytes):
+                raise AssertionError(f"cached subject read the wrong ID attachment: {subject_metrics['depth']}")
+        _, tie_reference_ids = visibility.depth_buffer(
+            renderer._view.tris, renderer._view.M, width, height,
+            bool(renderer._view.camera.perspective))
+        if not np.array_equal(renderer._view.index, tie_reference_ids):
+            raise AssertionError("cached CPU consumer did not receive the reference IDs")
+        settings["opacity"] = 0
+
+        from croquis_blender.rendering.gpu import fade as fade_module
+        fade_budget = fade_module._MAX_BOUNDS_BYTES
+        settings["unfinished"] = True
+        renderer.fade_pass._view_key = None
+        fade_module._MAX_BOUNDS_BYTES = 0
+        try:
+            _resident_fade_layers, _, fallback_fade_metrics = renderer.render(
+                tie_source, RenderRequest(width), settings)
+            _resident_fade_layers = None
+        finally:
+            fade_module._MAX_BOUNDS_BYTES = fade_budget
+            settings["unfinished"] = False
+        if (fallback_fade_metrics["fade"].get("fallback_reason") !=
+                "subject bounds table exceeds the readback budget"
+                or fallback_fade_metrics["fade"]["pixel_upload_bytes"] != width * height * 4):
+            raise AssertionError("rejected subject table did not use the legacy fade")
+        np.testing.assert_allclose(renderer.paint_pass.readback(), resident_fade_pixels, atol=1e-7, rtol=0)
+
+        # Reject the tile budget and give the CPU fallback an incomplete mask.
+        # The fallback must still upload the exact IDs in place.
+        from croquis_blender.rendering.gpu import material_ids
         renderer._view = renderer._view_key = None
         upload_candidates = renderer.depth_pass.upload_reference_id_candidates
+        tile_budget = material_ids._MAX_TILE_REFERENCES
 
         def force_candidate_miss(reference_index, current_index, candidate_faces):
             return upload_candidates(reference_index, current_index,
                                       np.zeros_like(candidate_faces))
 
         renderer.depth_pass.upload_reference_id_candidates = force_candidate_miss
+        material_ids._MAX_TILE_REFERENCES = 0
         try:
             _fallback_layers, _fallback_passes, fallback_renderer_metrics = renderer.render(
                 tie_source, RenderRequest(width), settings)
         finally:
+            material_ids._MAX_TILE_REFERENCES = tile_budget
             renderer.depth_pass.upload_reference_id_candidates = upload_candidates
         integrated_fallback = fallback_renderer_metrics.get("material_id_repair", {})
         if (integrated_fallback.get("strategy") != "full_reference_upload"
+                or integrated_fallback.get("gpu_fallback_reason") != "exact ID tile reference budget exceeded"
                 or integrated_fallback.get("fallback_reason")
                     != "reference_mismatch_outside_candidate_faces"
                 or integrated_fallback.get("upload_bytes")
@@ -613,6 +791,10 @@ try:
             raise AssertionError(
                 "hybrid renderer did not fail closed on a missed material candidate: "
                 f"{integrated_fallback}")
+        if (fallback_renderer_metrics["depth"]["native_id_readback_bytes"] != width * height * 4
+                or fallback_renderer_metrics["camera_id_readback_bytes"] != width * height * 4
+                or not np.array_equal(renderer._view.index, tie_reference_ids)):
+            raise AssertionError("CPU recovery did not read native IDs once and preserve resolved IDs")
         if (renderer.depth_pass._projector is not None
                 and renderer.depth_pass.id_texture
                     is not renderer.depth_pass._projector.id_texture):
@@ -712,11 +894,49 @@ try:
             "paint_map_upload_bytes": renderer.paint_pass.last_diagnostics.get(
                 "map_upload_bytes"),
         }
+
+        watercolour_settings = presets.apply_preset(presets.DEFAULTS, "watercolour")
+        watercolour_settings.update(shadows=True, hatching=False, unfinished=True,
+                                    construction=False, ground=False, weight=0)
+        _watercolour_layers, _watercolour_passes, watercolour_metrics = renderer.render(
+            source, RenderRequest(width), watercolour_settings)
+        watercolour_paint = dict(renderer.paint_pass.last_diagnostics)
+        if (not watercolour_metrics["cpu_face_maps_deferred"]
+                or not watercolour_metrics["resident_face_maps_used"]
+                or not watercolour_metrics["face_maps"].get("shadow_flags_composited")
+                or not watercolour_metrics["fade"].get("resident")
+                or watercolour_metrics["camera_id_readback_bytes"] != 0
+                or watercolour_paint.get("fade_upload_bytes") != 0
+                or watercolour_paint.get("pixel_map_upload_bytes") != 0
+                or watercolour_paint.get("resident_map_readback_bytes") != 0):
+            raise AssertionError("watercolour sent CPU pixel maps or read back resident maps")
+        palette_size = int(np.count_nonzero(np.unique(source.croquis_colours[1]) >= 0))
+        if watercolour_paint["wash_layers"] > 2 * palette_size + 3:
+            raise AssertionError("watercolour scheduled palette colours absent from the scene")
+        watercolour_error = assert_gpu_fill_matches_cpu(
+            _watercolour_layers, renderer, cpu_shadow_view,
+            presets.marker_style(watercolour_settings), "watercolour",
+            fade=compose.fade_map(compose.subject_mask(cpu_shadow_view.index, cpu_shadow_view.tris),
+                                  cpu_shadow_view.bh / 1000.0))
+        report["watercolour_renderer"] = {
+            "fill_max_absolute_error": watercolour_error,
+            "scene_palette_size": palette_size,
+            "paint": watercolour_paint,
+            "shadow_sampling": watercolour_metrics["shadow_sampling"],
+        }
     finally:
-        _layers = _passes = _shadow_layers = _shadow_passes = None
+        _layers = _passes = _paper_cache_layers = None
+        construction_fallback_layers = None
+        paper_texture = sheet = None
+        _shadow_layers = _shadow_passes = None
         _contrast_layers = _contrast_passes = _contrast_shadow_layers = _contrast_shadow_passes = None
+        _watercolour_layers = _watercolour_passes = None
         _fallback_layers = _fallback_passes = None
         _tie_layers = tie_passes = tie_source = source = None
+        if paper_lifecycle_pass:
+            paper_lifecycle_pass.close()
+        if construction_fallback_renderer:
+            construction_fallback_renderer.close()
         renderer.close()
 
     report.update({"status": "passed", "backend": backend,
@@ -758,7 +978,23 @@ try:
                               "close_cleared_resources": face_close_cleared},
         "renderer_integration": {"resident_face_maps_used": True,
                                   "map_upload_bytes": int(integration_paint.get("map_upload_bytes", -1)),
+                                  "construction_visibility": construction_visibility,
+                                  "construction_fallback_visibility": (
+                                      construction_fallback_metrics.get("construction_visibility", {})
+                                      if construction_fallback_metrics else {}),
+                                  "construction_fallback_camera_id_readback_bytes": (
+                                      construction_fallback_metrics.get("camera_id_readback_bytes", 0)
+                                      if construction_fallback_metrics else 0),
+                                  "construction_geometry_and_opacity_exact":
+                                      construction_geometry_opacity_exact,
+                                  "construction_stroke_count": construction_stroke_count,
+                                  "construction_rgba_exact": construction_rgba_exact,
+                                  "paper_first_pass": stroke_first_pass,
+                                  "paper_cached_pass": stroke_cached_pass,
+                                  "paper_cache_rgba_exact": True,
+                                  "paper_cache_lifecycle": paper_cache_lifecycle,
                                   "ambiguous_material_ids": ambiguous_renderer_metrics,
+                                  "cached_subject_id_readback_once": True,
                                   "ambiguous_material_id_fail_closed":
                                       fallback_renderer_metrics.get("material_id_repair", {}),
                                   "long_axis_reduction": integration_angle_metrics,
@@ -777,6 +1013,8 @@ except Exception as exc:
     report["error"] = repr(exc)
     report["traceback"] = traceback.format_exc()
 finally:
+    fade_image = None
+    if fade_pass: fade_pass.close()
     resident = fill = framebuffer = reuse_framebuffer = None
     resident_reuse = resident_stable = tie_resident = tie_framebuffer = tie_maps = None
     deferred_fill = deferred_actual = contrast_fill = contrast_actual = expected_contrast = None

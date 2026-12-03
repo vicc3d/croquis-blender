@@ -1,10 +1,4 @@
-"""Classify when overlapping materials need exact CPU triangle IDs.
-
-Compare the native GPU depth/ID raster with Croquis' exact CPU reference on
-small, synthetic fixtures. A parity difference on a tie is reported rather
-than treated as a GPU failure when the material-plane classifier requests the
-intentional CPU reference ID pass.
-"""
+"""Compare native, repaired and exact GPU surface IDs with the CPU raster."""
 import gc
 import json
 import os
@@ -212,7 +206,14 @@ try:
 
         pixel_pairs = Counter((int(cpu_ids[y, x]), int(gpu_ids[y, x]))
                               for y, x in zip(*np.nonzero(mismatch)))
+        exact_ids = depth_pass.resolve_exact_ids(triangles, matrix, width, height, perspective)
+        if exact_ids is None or not np.array_equal(exact_ids, cpu_ids):
+            changed = None if exact_ids is None else int(np.count_nonzero(exact_ids != cpu_ids))
+            raise AssertionError(
+                f"{kind}: exact GPU ID raster differs from CPU at {changed} pixels, "
+                f"metrics={depth_pass.last_exact_id_metrics}")
         report["cases"][kind] = {
+            "exact_gpu_ids": depth_pass.last_exact_id_metrics.copy(),
             "requires_cpu_reference_material_ids": bool(requires_reference),
             "candidate_face_ids": np.flatnonzero(candidate_faces).astype(int).tolist(),
             "candidate_face_count": int(candidate_faces.sum()),
@@ -237,6 +238,26 @@ try:
             "projection": metrics.get("projection"),
         }
 
+    # Exercise near-plane clipping and the reference's small/large tie order
+    # at a size with partial tiles on both axes.
+    sample_triangles, matrix, _ = fixture("coincident")
+    sample_triangles[:, :, 2] = 0.0
+    sizes = np.array([0.15, 0.8, 0.08, 0.8, 0.22, 0.04, 0.015])
+    bucket_ties = sample_triangles[0] * sizes[:, None, None]
+    crossing = sample_triangles.copy()
+    crossing[:, 0, 2] = -1.4
+    crossing[1, :, 2] -= 1e-8
+    all_clipped = sample_triangles.copy()
+    all_clipped[:, :, 2] = -1.4
+    for name, faces in (("depth_bucket_ties", bucket_ties), ("near_clip", crossing),
+                        ("empty_after_clip", all_clipped)):
+        _, reference = visibility.depth_buffer(faces, matrix, 127, 91, False)
+        depth_pass.render(faces, matrix, 127, 91, False)
+        exact = depth_pass.resolve_exact_ids(faces, matrix, 127, 91, False)
+        if not np.array_equal(exact, reference):
+            raise AssertionError(f"{name}: exact GPU IDs differ from CPU after clipping/binning")
+        report["cases"][name] = {"exact_gpu_ids": depth_pass.last_exact_id_metrics.copy()}
+
     # Exercise candidate resolution through the renderer's public generator.
     # The test fails if its material ambiguity path asks the CPU reference to
     # rasterize all faces instead of the two faces in the selected group.
@@ -246,6 +267,7 @@ try:
     from croquis_blender.scene_view import Camera
 
     triangles, matrix, perspective = fixture("many_separated_one_tie")
+    triangles[-1, :, 2] -= 1e-8
     colours = np.arange(len(triangles), dtype=np.int64)
     tones = np.full(len(triangles), 0.5, dtype=np.float64)
     camera = Camera(np.eye(4), np.eye(4), perspective, width / height)
@@ -260,11 +282,11 @@ try:
 
         def hlr_geometry(self):
             empty_edges = np.empty((0, 2, 3), dtype=np.float64)
-            return triangles, empty_edges, empty_edges, empty_edges
+            return self.croquis_colours[0], empty_edges, empty_edges, empty_edges
 
     viewport = CandidateViewport()
     viewport.camera = camera
-    renderer = GpuRenderer()
+    renderer = GpuRenderer(gpu_material_ids=False)
     depth_calls = []
     reference_depth_buffer = visibility.depth_buffer
 
@@ -299,13 +321,88 @@ try:
             raise AssertionError(
                 f"candidate-only material resolution did not reach the safe path: "
                 f"{candidate_resolution}")
+        _, full_ids = reference_depth_buffer(triangles, matrix, width, height, perspective)
+        if not np.array_equal(renderer._view.index, full_ids):
+            raise AssertionError("disjoint candidate repair differs from the full CPU IDs")
+        if candidate_resolution["triangle_id_repair_changed_pixels"] <= 0:
+            raise AssertionError("disjoint test did not exercise a resident ID update")
         report["candidate_only_renderer_resolution"] = {
             "status": "passed",
             "total_faces": len(triangles),
             "candidate_faces": expected_candidate_count,
-            "cpu_depth_buffer_face_counts": depth_calls,
+            "cpu_depth_buffer_face_counts": depth_calls.copy(),
             "depth_metrics": candidate_resolution,
         }
+        steps.close()
+
+        # Changing only materials can remove the ambiguity. The GPU attachment
+        # and the CPU index must then both return to the native raster result.
+        viewport.croquis_colours = (triangles, np.zeros_like(colours), tones)
+        viewport.material_key = "material-no-tie"
+        depth_calls.clear()
+        steps = renderer.render_steps(viewport, RenderRequest(width),
+                                      presets.apply_preset(presets.DEFAULTS, "colour_marker"))
+        next(steps)
+        next(steps)
+        native_index = renderer._view.index
+        framebuffer = gpu.types.GPUFrameBuffer(color_slots=[renderer.depth_pass.id_texture])
+        with framebuffer.bind():
+            encoded = np.frombuffer(framebuffer.read_color(
+                0, 0, width, height, 1, 0, "UINT"), dtype=np.uint32,
+                count=width * height).reshape(height, width)[::-1].copy()
+        framebuffer = None
+        if (depth_calls or np.array_equal(native_index, full_ids)
+                or not np.array_equal(native_index, encoded.astype(np.int64) - 1)):
+            raise AssertionError("material-only edit reused the repaired triangle IDs")
+        steps.close()
+
+        # A different plane in front of the ambiguity needs the full reference
+        # so that candidate-only rasterization cannot paint over its winner.
+        occluder = triangles[-1].copy()
+        occluder[:, :2] = (occluder[:, :2] + occluder[:, :2].mean(axis=0)) / 2
+        occluder[:, 2] -= 0.073
+        occluded_triangles = np.concatenate((triangles, occluder[None]))
+        viewport.croquis_colours = (occluded_triangles, np.append(colours, 11),
+                                    np.append(tones, 0.5))
+        viewport.geometry_key = viewport.material_key = "material-occluder"
+        depth_calls.clear()
+        steps = renderer.render_steps(viewport, RenderRequest(width),
+                                      presets.apply_preset(presets.DEFAULTS, "colour_marker"))
+        next(steps)
+        next(steps)
+        _, occluded_ids = reference_depth_buffer(occluded_triangles, matrix,
+                                                 width, height, perspective)
+        if (depth_calls != [len(occluded_triangles)]
+                or not np.any(occluded_ids == len(occluded_triangles) - 1)
+                or not np.array_equal(renderer._view.index, occluded_ids)):
+            raise AssertionError(
+                "overlapping noncandidate was not resolved by full CPU raster: "
+                f"face_counts={depth_calls}, occluder_pixels="
+                f"{np.count_nonzero(occluded_ids == len(occluded_triangles) - 1)}, "
+                f"different_ids={np.count_nonzero(renderer._view.index != occluded_ids)}")
+        report["candidate_overlap_full_reference"] = {
+            "cpu_depth_buffer_face_counts": depth_calls.copy(),
+            "occluder_pixels": int(np.count_nonzero(occluded_ids == len(triangles))),
+        }
+        steps.close()
+
+        # The default renderer must resolve the same occluder on the GPU, and
+        # keep the resolved view available for style-only edits.
+        renderer._gpu_material_ids = True
+        renderer._view = renderer._view_key = None
+        depth_calls.clear()
+        settings = presets.apply_preset(presets.DEFAULTS, "colour_marker")
+        for _ in range(2):
+            steps = renderer.render_steps(viewport, RenderRequest(width), settings)
+            next(steps)
+            next(steps)
+            if (depth_calls or renderer._view._material_id_source != "gpu_fp64_tiles"
+                    or not np.array_equal(renderer._view.index, occluded_ids)):
+                raise AssertionError("default render did not resolve the occluded IDs on the GPU")
+            steps.close()
+        if not renderer._view.depth_metrics.get("cache_hit"):
+            raise AssertionError("style render did not reuse the exact GPU IDs")
+        report["default_renderer_no_cpu_raster"] = True
     finally:
         visibility.depth_buffer = reference_depth_buffer
         if steps is not None:
@@ -316,8 +413,8 @@ try:
                    "resolution": [width, height],
                    "material_ids": colours.tolist(),
                    "candidate_scope": (
-                       "conservative rounded plane groups; exact hybrid reference "
-                       "still resolves the full image"),
+                       "disjoint projected candidates, with full hybrid reference "
+                       "for overlapping bounds or unsupported projections"),
                    "reference": "croquis_blender.core.visibility.depth_buffer"})
 except Exception as exc:
     report["error"] = repr(exc)

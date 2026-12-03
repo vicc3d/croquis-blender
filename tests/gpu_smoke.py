@@ -262,6 +262,23 @@ try:
                 "far-plane CPU/GPU parity failed: legacy CPU rasterizes beyond the far clip "
                 f"({cpu_far_pixels} pixels), GPU clips it ({gpu_far_pixels} pixels)"
             )
+        cache_key = ("resident-camera", *size)
+        lazy_args = (far_only, np.eye(4), size[0], size[1], False)
+        for expect_hit in (False, True):
+            z, ids, metrics = depth_pass.render(*lazy_args, geometry_key=cache_key,
+                                                readback=False, readback_depth=False)
+            if (z is not None or ids is not None or metrics["readback_bytes"]
+                    or metrics["result_cache_hit"] != expect_hit):
+                raise AssertionError("resident camera cache unexpectedly rasterized or read back again")
+        lazy_metrics = {}
+        resolved_ids = depth_pass.read_ids(lazy_metrics)
+        if (not np.array_equal(resolved_ids, gpu_far_id)
+                or lazy_metrics["native_id_readback_bytes"] != size[0] * size[1] * 4):
+            raise AssertionError("resident camera cache returned the wrong IDs on demand")
+        _, eager_ids, _ = depth_pass.render(*lazy_args, geometry_key=cache_key)
+        if not np.array_equal(eager_ids, gpu_far_id):
+            raise AssertionError("eager read was served from a cache entry without CPU IDs")
+        result["resident_camera_id_cache"] = {"status": "passed", "ondemand_readback": lazy_metrics}
         # The same pass and context-owned shader can be closed idempotently.
         cached_projector = depth_pass._projector
         depth_pass.close()
